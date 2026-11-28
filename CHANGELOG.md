@@ -42,6 +42,14 @@ All notable changes to MapAnything will be documented in this file.
   colliding bar labels / AUC@5 labels, metric-scale panel title); the K-tier marker
   became a ring drawn over the f16 dot so pi4 (q8_0 = f16 latency) no longer
   looks like a single-point model.
+- Merged `origin/main` (capi `BackendOptions` f32-accuracy profiles replacing the global env-writer
+  functions, `RuntimeOptions::cameras_only`, the shared-weights `VGGTRuntime` constructor, legacy-quant
+  dequant under `f32_accuracy`). `vggt_graph.cpp` auto-merged; `RuntimeOptions` kept both sides'
+  fields. `cli.cpp` now builds `BackendOptions` explicitly with both accuracy profiles tied to
+  `--f32-accuracy`, so the default binary keeps the TF32 / Vulkan fp16 paths every published latency
+  table and gate threshold was measured on. Verified on the merged binary: lev24 md5 protocol
+  identical on CUDA/Vulkan/CPU f16 + CUDA/Vulkan q8_0, pi4 q8_0 and omega f16/q8_0 gate cells
+  metric-identical to the 2026-11-28 archives, full-fleet gate re-run (see the section below).
 - CPU latency re-measured (2026-11-28) on the dequant-staged binary under shared desktop load (`models/MODEL_CARDS.md` §1.1); the first omega q8_0/q6_K rows of that session (10.1 s / 21.2 s, iteration times rising monotonically inside one process) were discarded as load drift after an interleaved staged-vs-native A/B reproduced 7.0-7.5 s for both arms and a re-run at lower load was written back
 
 ## [1.1.0] - 2026-01-18

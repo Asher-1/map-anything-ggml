@@ -220,8 +220,6 @@ int main(int argc, char** argv) {
             // K/V F16 conversion otherwise seeds chaotic drift on quantized
             // tiers through deep decoder stacks (pi4 teaser q8_0 case).
             ropts.f32_accuracy = true;
-            set_cuda_f32_accuracy_mode();
-            set_vulkan_f32_accuracy_mode();
         }
         else if (a == "--threads") cpu_threads = std::stoi(next("--threads"));
         else if (a == "--repeats") repeats = std::stoi(next("--repeats"));
@@ -251,7 +249,16 @@ int main(int argc, char** argv) {
     }
 
     const double t0 = steady_ms();
-    Backend be = init_backend(cpu_threads);
+    // The backend accuracy profiles (exact-F32 cuBLAS instead of TF32, the
+    // Vulkan fp16/coopmat shader disable) follow --f32-accuracy exactly like
+    // the graph-level flag: the default binary keeps the TF32 / Vulkan fp16
+    // paths every published latency table and gate threshold was measured on.
+    BackendOptions bopts;
+    bopts.device = "auto";
+    bopts.cpu_threads = cpu_threads;
+    bopts.cuda_f32_accuracy = ropts.f32_accuracy;
+    bopts.vulkan_f32_accuracy = ropts.f32_accuracy;
+    Backend be = init_backend(bopts);
     log_info("backend: %s", be.name.c_str());
 
     auto model = load_gguf(model_path);

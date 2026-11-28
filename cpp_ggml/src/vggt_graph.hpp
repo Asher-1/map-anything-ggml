@@ -46,8 +46,10 @@ struct RuntimeOptions {
     // convert F32 K/V to F16 — ~5e-4 relative per call, amplified through 24
     // aggregator blocks). Costs T^2 score memory; parity-critical CUDA runs
     // need it (torch computes attention in exact F32). On CPU/Vulkan the
-    // flash path is already F32-exact, so the flag is a no-op there. Off by
-    // default.
+    // flash path is already F32-exact, so the attention part is a no-op
+    // there. It also dequantizes Q8_0/Q4_x/Q5_x Linear weights to F32 per
+    // call on CPU/CUDA, whose quantized GEMMs otherwise quantize the
+    // activation too (see lin()). Off by default.
     bool f32_accuracy = false;
     // Pi4 encoder F16 activations (CUDA only): the 24-block encoder stack
     // runs with F16 activations end-to-end (one cast in after patch_embed,
@@ -67,6 +69,12 @@ struct RuntimeOptions {
     // all frames (official query_frame; the head's reference frame). The
     // head runs in rotated order (s+q)%S and outputs are restored.
     int query_frame = 0;
+    // Camera-only graph: skip the dense (DPT depth) head, leaving
+    // VGGTOutputs::depth/depth_conf empty - the official
+    // VGGTEncoder.predict_cameras path ("without decoding depths"), used by
+    // evaluators that only need poses for extra views. Honored by the
+    // vggt-omega builder; others ignore it. Off by default.
+    bool cameras_only = false;
 };
 
 struct VGGTOutputs {
@@ -147,6 +155,12 @@ class VGGTRuntime {
     // Does not take ownership of the GGUFModel; it must outlive the runtime.
     VGGTRuntime(const GGUFModel& model, Backend backend, int n_views,
                 int height, int width,
+                const RuntimeOptions& opts = RuntimeOptions());
+    // Another view count / resolution on the SAME staged weights: the graph
+    // is built anew, the weight buffer of `weights` is shared, not copied
+    // (one 1B-model buffer instead of one per shape). `weights` must be
+    // valid and outlive this runtime.
+    VGGTRuntime(const VGGTRuntime& weights, int n_views, int height, int width,
                 const RuntimeOptions& opts = RuntimeOptions());
     ~VGGTRuntime();
 
