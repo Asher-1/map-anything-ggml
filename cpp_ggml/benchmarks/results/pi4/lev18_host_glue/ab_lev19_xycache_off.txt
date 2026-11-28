@@ -1,0 +1,8 @@
+  inference_p50      172.8 173.2 171.3 174.4 173.7 172.0  med 173.2
+  stage1_p50         54.7 55.0 55.0 55.1 54.9 54.7  med 55.0
+  stage2_point_head  39.6 38.6 39.5 39.4 39.1 39.5  med 39.5
+  stage3_refiner     65.5 63.9 64.5 67.0 65.0 63.1  med 65.0
+  refiner_host_idx   6.0 6.6 6.0 5.9 6.8 6.1  med 6.1
+  refiner_idx_slots  4.0 4.7 4.0 4.0 4.8 4.1  med 4.1
+  refiner_idx_fill   1.9 2.0 2.0 1.9 2.0 2.0  med 2.0
+  refiner_get        0.9 1.2 0.9 0.9 0.9 1.0  med 0.9

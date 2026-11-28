@@ -1,0 +1,22 @@
+== benchmarks/results/pi4/lev20_devglue/autocast_probe_f32.csv: 26 sets
+  (msf = raw MetricHead msf; mean/median = native distance to camera0; t = native |t_view1|)
+  f16  / bf16  msf        ratio mean +1.00896  median +1.00764  std 0.00502  mean|d| 0.00910
+  f16  / bf16  mean-dis   ratio mean +0.99847  median +0.99868  std 0.00271  mean|d| 0.00239
+  f16  / bf16  median-dis ratio mean +0.99831  median +0.99786  std 0.00243  mean|d| 0.00254
+  f16  / bf16  t          ratio mean +0.99913  median +0.99913  std 0.00341  mean|d| 0.00276
+  off  / bf16  msf        ratio mean +1.00844  median +1.00703  std 0.00477  mean|d| 0.00853
+  off  / bf16  mean-dis   ratio mean +0.99857  median +0.99863  std 0.00245  mean|d| 0.00228
+  off  / bf16  median-dis ratio mean +0.99837  median +0.99779  std 0.00244  mean|d| 0.00247
+  off  / bf16  t          ratio mean +0.99876  median +0.99862  std 0.00345  mean|d| 0.00285
+  cpp  / bf16  msf        ratio mean +1.00940  median +1.00762  std 0.00528  mean|d| 0.00950
+  cpp  / bf16  mean-dis   ratio mean +0.99291  median +0.99680  std 0.01085  mean|d| 0.00720
+  cpp  / bf16  median-dis ratio mean +0.99776  median +0.99763  std 0.00331  mean|d| 0.00304
+  cpp  / bf16  t          ratio mean +0.99892  median +0.99876  std 0.00345  mean|d| 0.00279
+  cpp / fp32   msf        ratio mean +1.00094  median +1.00091  std 0.00082  mean|d| 0.00101
+  cpp / fp32   mean-dis   ratio mean +0.99432  median +0.99896  std 0.01026  mean|d| 0.00570
+  cpp / fp32   median-dis ratio mean +0.99939  median +0.99966  std 0.00163  mean|d| 0.00109
+  cpp / fp32   t          ratio mean +1.00017  median +1.00010  std 0.00039  mean|d| 0.00034
+  fp32/bf16 msf: log-offset mean +0.00840  sem 0.00094  positive sets 25/26  range -0.0011 .. +0.0206
+  cpp/fp32  msf: log-offset mean +0.00094  sem 0.00016  positive sets 22/26  range -0.0003 .. +0.0032
+  cpp/fp32 mean-dis worst sets: 75:+1.0032, 40:+1.0025, 110:+1.0021
+  cpp/fp32 median-dis worst sets: 15:+0.9604, 70:+0.9650, 5:+0.9828

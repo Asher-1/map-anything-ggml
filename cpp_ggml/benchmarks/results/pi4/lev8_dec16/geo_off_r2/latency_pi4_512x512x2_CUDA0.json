@@ -1,0 +1,86 @@
+{
+  "cli": "build-cuda/bin/vggt-cli",
+  "model": "pi4",
+  "H": 512,
+  "W": 512,
+  "S": 2,
+  "repeats": 7,
+  "warmup": 2,
+  "tracking": false,
+  "f16_act": false,
+  "entries": {
+    "f16": {
+      "backend": "CUDA0",
+      "inference_ms": {
+        "p50": 244.48,
+        "p95": 251.91,
+        "mean": 245.37
+      },
+      "stage_ms": {
+        "stage1_backbone": 80.98,
+        "stage2_aggregator": 0.0,
+        "stage3_heads": 0.0
+      },
+      "iterations_ms": [
+        241.94,
+        251.91,
+        244.5,
+        244.48,
+        244.44,
+        246.3,
+        244.04
+      ],
+      "samples": [
+        {
+          "backend": "CUDA0",
+          "S": 2,
+          "H": 512,
+          "W": 512,
+          "image_size": 512,
+          "resize_mode": "balanced",
+          "timing_ms": {
+            "load_model": 815.7,
+            "preprocess": 3.84,
+            "build_graphs": 571.33,
+            "inference_total": 244.04,
+            "refiner_build_b": 4.74,
+            "refiner_fill_conv0": 0.0,
+            "refiner_fill_convp": 0.0,
+            "refiner_fill_feat": 0.0,
+            "refiner_fill_pool": 0.0,
+            "refiner_fill_up": 0.0,
+            "refiner_get": 0.8,
+            "refiner_host_idx": 5.82,
+            "refiner_idx_bins": 0.0,
+            "refiner_idx_fill": 2.18,
+            "refiner_idx_lvl0": 0.0,
+            "refiner_idx_pool": 0.0,
+            "refiner_idx_slots": 3.65,
+            "refiner_upload": 0.0,
+            "refiner_upload_cond": 1.45,
+            "stage1_backbone": 80.95,
+            "stage2_point_head": 65.09,
+            "stage3_refiner": 80.02,
+            "write_outputs": 7.72,
+            "end_to_end": 3694.8,
+            "warmup": 2.0,
+            "repeats": 7.0,
+            "inference_p50": 244.48,
+            "inference_p95": 251.91,
+            "inference_mean": 245.37,
+            "stage1_p50": 80.98,
+            "iterations_ms": [
+              241.94,
+              251.91,
+              244.5,
+              244.48,
+              244.44,
+              246.3,
+              244.04
+            ]
+          }
+        }
+      ]
+    }
+  }
+}

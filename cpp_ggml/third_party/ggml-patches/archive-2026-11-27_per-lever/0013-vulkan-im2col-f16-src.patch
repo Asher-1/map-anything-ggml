@@ -1,0 +1,99 @@
+diff --git a/src/ggml-vulkan/ggml-vulkan.cpp b/src/ggml-vulkan/ggml-vulkan.cpp
+index ebf2736..38f8f7f 100644
+--- a/src/ggml-vulkan/ggml-vulkan.cpp
++++ b/src/ggml-vulkan/ggml-vulkan.cpp
+@@ -1138,6 +1138,7 @@ struct vk_device_struct {
+     vk_pipeline pipeline_dsv4_hc_post_f32;
+     std::map<vk_solve_tri_pipeline_state, vk_pipeline> pipeline_solve_tri_f32;
+     vk_pipeline pipeline_im2col_f32, pipeline_im2col_f32_f16;
++    vk_pipeline pipeline_im2col_f16, pipeline_im2col_f16_f32; // patch 0013: F16 src (2D)
+     vk_pipeline pipeline_im2col_3d_f32, pipeline_im2col_3d_f32_f16;
+     vk_pipeline pipeline_timestep_embedding_f32;
+     vk_pipeline pipeline_conv_transpose_1d_f32;
+@@ -6173,6 +6174,8 @@ static void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
+     ggml_vk_create_pipeline(device, device->pipeline_im2col_f32, "im2col_f32", im2col_f32 ## bda ## _len, im2col_f32 ## bda ## _data, "main", 2, sizeof(vk_op_im2col_push_constants), {512, 1, 1}, { device->subgroup_size }, 1, true);   \
+     ggml_vk_create_pipeline(device, device->pipeline_im2col_3d_f32, "im2col_3d_f32", im2col_3d_f32 ## bda ## _len, im2col_3d_f32 ## bda ## _data, "main", 2, sizeof(vk_op_im2col_3d_push_constants), {512, 1, 1}, { 512 }, 1, true);      \
+     ggml_vk_create_pipeline(device, device->pipeline_im2col_f32_f16, "im2col_f32_f16", im2col_f32_f16 ## bda ## _len, im2col_f32_f16 ## bda ## _data, "main", 2, sizeof(vk_op_im2col_push_constants), {512, 1, 1}, { device->subgroup_size }, 1, true);   \
++    ggml_vk_create_pipeline(device, device->pipeline_im2col_f16, "im2col_f16", im2col_f16 ## bda ## _len, im2col_f16 ## bda ## _data, "main", 2, sizeof(vk_op_im2col_push_constants), {512, 1, 1}, { device->subgroup_size }, 1, true);   \
++    ggml_vk_create_pipeline(device, device->pipeline_im2col_f16_f32, "im2col_f16_f32", im2col_f16_f32 ## bda ## _len, im2col_f16_f32 ## bda ## _data, "main", 2, sizeof(vk_op_im2col_push_constants), {512, 1, 1}, { device->subgroup_size }, 1, true);   \
+     ggml_vk_create_pipeline(device, device->pipeline_im2col_3d_f32_f16, "im2col_3d_f32_f16", im2col_3d_f32_f16 ## bda ## _len, im2col_3d_f32_f16 ## bda ## _data, "main", 2, sizeof(vk_op_im2col_3d_push_constants), {512, 1, 1}, { 512 }, 1, true);
+     if (device->shader_int64 && device->buffer_device_address) {
+         IM2COL(_bda)
+@@ -12076,6 +12079,13 @@ static vk_pipeline ggml_vk_op_get_pipeline(ggml_backend_vk_context * ctx, const
+         if (src1->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F16) {
+             return ctx->device->pipeline_im2col_f32_f16;
+         }
++        // patch 0013: F16 src (2D) — Vulkan twin of CUDA patch 0011
++        if (src1->type == GGML_TYPE_F16 && dst->type == GGML_TYPE_F16) {
++            return ctx->device->pipeline_im2col_f16;
++        }
++        if (src1->type == GGML_TYPE_F16 && dst->type == GGML_TYPE_F32) {
++            return ctx->device->pipeline_im2col_f16_f32;
++        }
+         return nullptr;
+     case GGML_OP_IM2COL_3D:
+         if (src1->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32) {
+@@ -14812,8 +14822,10 @@ static void ggml_vk_im2col(ggml_backend_vk_context * ctx, vk_context& subctx, co
+     const uint32_t OH = is_2D ? dst->ne[2] : 1;
+     const uint32_t OW =         dst->ne[1];
+ 
+-    const uint32_t offset_delta = src1->nb[is_2D ? 2 : 1] / 4; // nb is byte offset, src is type float32
+-    const uint32_t batch_offset = src1->nb[is_2D ? 3 : 2] / 4; // nb is byte offset, src is type float32
++    // patch 0013: strides in ELEMENTS of the src type (was hardwired /4
++    // for F32; F16 src divides by 2) — mirrors CUDA patch 0011's caller fix
++    const uint32_t offset_delta = src1->nb[is_2D ? 2 : 1] / ggml_type_size(src1->type);
++    const uint32_t batch_offset = src1->nb[is_2D ? 3 : 2] / ggml_type_size(src1->type);
+ 
+     const uint32_t batch = src1->ne[is_2D ? 3 : 2];
+ 
+@@ -19690,8 +19702,10 @@ static bool ggml_backend_vk_device_supports_op(ggml_backend_dev_t dev, const ggm
+             return ggml_is_contiguous(op->src[0]) && op->src[0]->type == GGML_TYPE_I32
+                 && ggml_is_contiguous(op->src[1]) && op->src[1]->type == GGML_TYPE_I32;
+         case GGML_OP_IM2COL:
++            // patch 0013: F16 src allowed (2D); the f16 pipeline selection
++            // above covers both dst types
+             return ggml_is_contiguous(op->src[1])
+-                && op->src[1]->type == GGML_TYPE_F32
++                && (op->src[1]->type == GGML_TYPE_F32 || op->src[1]->type == GGML_TYPE_F16)
+                 && (op->type == GGML_TYPE_F32 || op->type == GGML_TYPE_F16);
+         case GGML_OP_IM2COL_3D:
+             return op->src[1]->type == GGML_TYPE_F32
+diff --git a/src/ggml-vulkan/vulkan-shaders/im2col.comp b/src/ggml-vulkan/vulkan-shaders/im2col.comp
+index f4130d2..f6f51c7 100644
+--- a/src/ggml-vulkan/vulkan-shaders/im2col.comp
++++ b/src/ggml-vulkan/vulkan-shaders/im2col.comp
+@@ -92,9 +92,13 @@ void im2col(const uint ow, const uint z_idx) {
+             const int iiw = base_iw + int(kx * p.d0);
+             const int iih = base_ih + int(ky * p.d1);
+ 
+-            A_TYPE val = A_TYPE(0);
++            // patch 0013: float local instead of A_TYPE — a float16_t local
++            // needs GL_EXT_shader_explicit_arithmetic_types (16bit_storage
++            // only covers buffer members). half->float->half is lossless,
++            // and the f32 instantiation is codegen-identical.
++            float val = 0.0;
+             if (uint(iih) < p.IH && uint(iiw) < p.IW) {
+-                val = data_a[ic_offset + uint(iih) * p.IW + uint(iiw)];
++                val = float(data_a[ic_offset + uint(iih) * p.IW + uint(iiw)]);
+             }
+ 
+ #if BDA
+diff --git a/src/ggml-vulkan/vulkan-shaders/vulkan-shaders-gen.cpp b/src/ggml-vulkan/vulkan-shaders/vulkan-shaders-gen.cpp
+index ce25740..f152d47 100644
+--- a/src/ggml-vulkan/vulkan-shaders/vulkan-shaders-gen.cpp
++++ b/src/ggml-vulkan/vulkan-shaders/vulkan-shaders-gen.cpp
+@@ -1115,6 +1115,14 @@ void process_shaders() {
+             std::string bda_def = bda ? "1" : "0";
+             string_to_spv("im2col" + dim_str + "_f32" + bda_str, "im2col" + dim_str + ".comp", merge_maps(base_dict, {{"A_TYPE", "float"}, {"D_TYPE", "float"}, {"D_SIZE", "4"}, {"BDA", bda_def}}));
+             string_to_spv("im2col" + dim_str + "_f32_f16" + bda_str, "im2col" + dim_str + ".comp", merge_maps(base_dict, {{"A_TYPE", "float"}, {"D_TYPE", "float16_t"}, {"D_SIZE", "2"}, {"BDA", bda_def}}));
++            // patch 0013: F16 src (2D only) — the Vulkan twin of CUDA patch
++            // 0011; lets the phead f16 island skip the boundary cast. The
++            // shader body is type-agnostic (host divides nb by the src type
++            // size), only the A_TYPE/D_TYPE instantiation differs.
++            if (dim_str.empty()) {
++                string_to_spv("im2col_f16" + bda_str, "im2col.comp", merge_maps(base_dict, {{"A_TYPE", "float16_t"}, {"D_TYPE", "float16_t"}, {"D_SIZE", "2"}, {"BDA", bda_def}}));
++                string_to_spv("im2col_f16_f32" + bda_str, "im2col.comp", merge_maps(base_dict, {{"A_TYPE", "float16_t"}, {"D_TYPE", "float"}, {"D_SIZE", "4"}, {"BDA", bda_def}}));
++            }
+         }
+     }
+ 

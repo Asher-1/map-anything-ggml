@@ -1,0 +1,54 @@
+== pi3x f16 build-cpu ==
+  pose16           max 0.00055  med_rel 0.00011  (gate med < 0.01)
+  local_points     max 0.15866  med_rel 0.00259  (gate med < 0.02)
+  conf             max 0.01009  med_rel 0.00303  (gate med < 0.1)
+  scale            torch 0.284635  cpp 0.284616  rel 0.00007
+  GATE: PASS  [pi3x f16]
+== pi3x f16 build-cuda ==
+  pose16           max 0.01374  med_rel 0.00210  (gate med < 0.01)
+  local_points     max 0.77202  med_rel 0.00465  (gate med < 0.02)
+  conf             max 0.05529  med_rel 0.00893  (gate med < 0.1)
+  scale            torch 0.284635  cpp 0.284590  rel 0.00016
+  GATE: PASS  [pi3x f16]
+== pi3x f16 build-vulkan ==
+  pose16           max 0.00552  med_rel 0.00065  (gate med < 0.01)
+  local_points     max 0.51721  med_rel 0.01321  (gate med < 0.02)
+  conf             max 0.04172  med_rel 0.00724  (gate med < 0.1)
+  scale            torch 0.284635  cpp 0.284614  rel 0.00007
+  GATE: PASS  [pi3x f16]
+== pi3x q8_0 build-cpu ==
+  pose16           max 0.01594  med_rel 0.00261  (gate med < 0.03)
+  local_points     max 0.83063  med_rel 0.01435  (gate med < 0.06)
+  conf             max 0.14484  med_rel 0.03149  (gate med < 0.3)
+  scale            torch 0.284635  cpp 0.284399  rel 0.00083
+  GATE: PASS  [pi3x q8_0]
+== pi3x q8_0 build-cuda ==
+  pose16           max 0.03820  med_rel 0.00424  (gate med < 0.03)
+  local_points     max 1.07649  med_rel 0.01179  (gate med < 0.06)
+  conf             max 0.21150  med_rel 0.02986  (gate med < 0.3)
+  scale            torch 0.284635  cpp 0.284799  rel 0.00058
+  GATE: PASS  [pi3x q8_0]
+== pi3x q8_0 build-vulkan ==
+  pose16           max 0.00664  med_rel 0.00133  (gate med < 0.03)
+  local_points     max 1.28589  med_rel 0.01195  (gate med < 0.06)
+  conf             max 0.13894  med_rel 0.01686  (gate med < 0.3)
+  scale            torch 0.284635  cpp 0.284593  rel 0.00015
+  GATE: PASS  [pi3x q8_0]
+== pi3x q6_K build-cpu ==
+  pose16           max 0.04363  med_rel 0.00491  (gate med < 0.03)
+  local_points     max 2.92479  med_rel 0.08182  (gate med < 0.06)  [FAIL]
+  conf             max 0.49170  med_rel 0.10029  (gate med < 0.3)
+  scale            torch 0.284635  cpp 0.283949  rel 0.00241
+  GATE: FAIL  [pi3x q6_K]
+== pi3x q6_K build-cuda ==
+  pose16           max 0.03006  med_rel 0.00470  (gate med < 0.03)
+  local_points     max 3.40734  med_rel 0.01453  (gate med < 0.06)
+  conf             max 0.61545  med_rel 0.08073  (gate med < 0.3)
+  scale            torch 0.284635  cpp 0.284956  rel 0.00113
+  GATE: PASS  [pi3x q6_K]
+== pi3x q6_K build-vulkan ==
+  pose16           max 0.03339  med_rel 0.00512  (gate med < 0.03)
+  local_points     max 3.39773  med_rel 0.01121  (gate med < 0.06)
+  conf             max 0.52810  med_rel 0.05816  (gate med < 0.3)
+  scale            torch 0.284635  cpp 0.284944  rel 0.00108
+  GATE: PASS  [pi3x q6_K]

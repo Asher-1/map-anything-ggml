@@ -18,7 +18,7 @@ View sampling: deterministic top-covisibility window per scene (the official
 loader uses a random walk; any connected window is valid for runtime parity
 since both runtimes see identical inputs).
 
-Usage (PYTHONPATH=/tmp/torch_cuda_lib:<repo>):
+Usage (PYTHONPATH=<repo>; python = a CUDA-torch env, e.g. ~/anaconda3/envs/python3.13/bin/python):
   python3 scripts/eval_cpp_cli.py \
       --data-root <...>/eth3d --metadata-dir <...>/metadata \
       --cli build-cuda/bin/vggt-cli \

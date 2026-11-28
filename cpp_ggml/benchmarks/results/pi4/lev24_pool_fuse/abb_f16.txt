@@ -1,0 +1,14 @@
+round 0: s3=62.9/68.0/65.8/64.7  e2e=160.2/167.4/163.6/168.1
+round 1: s3=69.3/67.6/65.1/63.1  e2e=169.2/167.1/161.8/170.1
+round 2: s3=68.2/67.5/67.1/62.9  e2e=174.4/167.3/168.9/163.9
+round 3: s3=68.2/66.7/63.5/62.8  e2e=159.3/160.9/155.6/162.3
+round 4: s3=67.1/67.7/64.8/61.1  e2e=158.5/161.3/161.3/159.3
+round 5: s3=68.7/67.4/63.3/61.6  e2e=158.3/153.4/156.5/148.8
+round 6: s3=68.1/66.8/63.3/62.4  e2e=155.4/154.7/152.0/151.9
+round 7: s3=67.2/66.9/63.6/63.5  e2e=157.4/156.9/157.8/151.2
+tier=f16 rounds=8 (desktop load present, interleaved, alternating order)
+inference_total       ctl= 158.91  bias= 161.11  pool= 159.56  new= 160.79   paired(new-ctl)  bias: -0.45+-1.57  pool: -1.89+-1.36  new: -2.13+-2.26
+stage1_backbone       ctl=  45.10  bias=  43.42  pool=  45.03  new=  48.55   paired(new-ctl)  bias: -1.81+-1.58  pool: -0.77+-1.55  new: +1.05+-1.35
+stage2_point_head     ctl=  37.74  bias=  38.91  pool=  39.52  new=  39.10   paired(new-ctl)  bias: +0.68+-0.74  pool: +1.16+-0.89  new: +0.57+-0.61
+stage3_refiner        ctl=  68.12  bias=  67.47  pool=  64.20  new=  62.83   paired(new-ctl)  bias: -0.15+-0.79  pool: -2.90+-0.96  new: -4.71+-0.98
+refiner_host_idx      ctl=   6.28  bias=   7.59  pool=   8.37  new=   7.49   paired(new-ctl)  bias: +1.12+-1.36  pool: +0.81+-1.05  new: +1.19+-1.39

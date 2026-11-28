@@ -1,0 +1,32 @@
+
+== CUDA geo: ctrl p50-median 387.5 ms [387.49, 390.15, 386.84]
+            new  p50-median 383.8 ms [381.26, 384.79, 383.84]  delta -0.9%
+   stage1_backbone        ctrl    77.80  new    78.91  (+1.11)
+   stage2_point_head      ctrl    84.08  new    79.34  (-4.74)
+   stage3_refiner         ctrl   122.70  new   119.66  (-3.04)
+   refiner_host_idx       ctrl    56.58  new    57.59  (+1.01)
+   refiner_upload         ctrl    30.64  new    30.00  (-0.64)
+
+== CUDA trk: ctrl p50-median 867.9 ms [867.94]
+            new  p50-median 858.0 ms [857.98]  delta -1.1%
+   stage1_backbone        ctrl   111.22  new   107.43  (-3.79)
+   stage2_point_head      ctrl    86.59  new    78.69  (-7.90)
+   stage3_refiner         ctrl   123.54  new   122.67  (-0.87)
+   refiner_host_idx       ctrl    53.35  new    55.58  (+2.23)
+   refiner_upload         ctrl    26.67  new    28.47  (+1.80)
+
+== Vulkan geo: ctrl p50-median 504.1 ms [500.85, 508.23, 504.05]
+            new  p50-median 500.4 ms [506.69, 499.09, 500.37]  delta -0.7%
+   stage1_backbone        ctrl    75.57  new    77.48  (+1.91)
+   stage2_point_head      ctrl   109.98  new   109.55  (-0.43)
+   stage3_refiner         ctrl   178.25  new   192.61  (+14.36)
+   refiner_host_idx       ctrl    67.18  new    68.99  (+1.81)
+   refiner_upload         ctrl    59.63  new    61.52  (+1.89)
+
+== Vulkan trk: ctrl p50-median 1100.3 ms [1100.3]
+            new  p50-median 1091.2 ms [1091.25]  delta -0.8%
+   stage1_backbone        ctrl   107.23  new   110.65  (+3.42)
+   stage2_point_head      ctrl   114.44  new   107.84  (-6.60)
+   stage3_refiner         ctrl   177.99  new   182.26  (+4.27)
+   refiner_host_idx       ctrl    65.17  new    64.89  (-0.28)
+   refiner_upload         ctrl    57.14  new    44.39  (-12.75)

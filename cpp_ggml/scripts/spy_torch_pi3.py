@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Dump pi3 stage tensors for parity debugging against the C++ builder.
 
-Usage (PYTHONPATH=/tmp/torch_cuda_lib:<pi3-src>:<repo>):
+Usage (PYTHONPATH=<pi3-src>:<repo>; python = a CUDA-torch env, e.g. ~/anaconda3/envs/python3.13/bin/python):
   python3 scripts/spy_torch_pi3.py <frames.bin> <H> <W> <S> <out_dir>
 
 All stage dumps are f32 token-major (S, T, C) so a C++ dump {C, T, S}

@@ -8,7 +8,7 @@ comparable.  The official model runs fp32 (its native training precision);
 note this in the report — cpp f16/q8_0 runs at lower weight precision.
 
 Usage:
-  PYTHONPATH=/tmp/torch_cuda_lib:. python3 scripts/bench_torch_pi3x.py \
+  PYTHONPATH=. python3 scripts/bench_torch_pi3x.py \
       --device cuda --repeats 10 --warmup 3 \
       --frames /tmp/frames518.bin --H 518 --W 518 --S 2 \
       --out benchmarks/results/bench_torch_pi3x_cuda.json
@@ -37,19 +37,44 @@ def main() -> None:
     ap.add_argument("--repeats", type=int, default=10)
     ap.add_argument("--warmup", type=int, default=3)
     ap.add_argument("--arch", default="pi3x",
-                    choices=["pi3x", "pi3", "vggt1b", "mapanything", "dust3r"],
+                    choices=["pi3x", "pi3", "pi4", "vggt1b", "mapanything",
+                             "dust3r"],
                     help="official torch harness to run; dust3r is the "
                          "pair-wise naver model (S must be 2, use a /16 "
                          "resolution such as 512; inputs are the raw [0,1] "
                          "frames, the official ImgNorm is applied inside)")
     ap.add_argument("--ckpt", default="",
                     help="checkpoint dir/pt; default per --arch")
+    ap.add_argument("--tracking", action="store_true",
+                    help="pi4 only: official tracking path (query_frame=0 "
+                         "-> motion_decoder + tracker + motion_mask + "
+                         "lift_tracks inside the timed forward)")
     ap.add_argument("--out", default="")
     args = ap.parse_args()
+    if args.tracking and args.arch != "pi4":
+        raise SystemExit("--tracking is only defined for --arch pi4")
 
     import torch
     import sys
-    if args.arch in ("pi3x", "pi3"):
+    if args.arch == "pi4":
+        # official yyfz233/Pi4: [0,1] imgs, ImageNet norm applied INSIDE the
+        # forward; example.py runs plain fp32 (.float()) without an autocast
+        # wrapper, so the baseline mirrors that (the FlexGEMM refiner needs
+        # CUDA either way)
+        import sys
+        sys.path.insert(0, str(CPP / "third_party" / "pi4-src"))
+        from pi4 import Pi4
+        ckpt = args.ckpt or str(CPP / "models/pytorch/pi4/model.safetensors")
+        frames = np.fromfile(args.frames, dtype=np.float32)
+        per = 3 * args.H * args.W
+        assert frames.size >= args.S * per, "frames file too small"
+        imgs = torch.from_numpy(frames[:args.S * per].copy()) \
+                    .reshape(args.S, 3, args.H, args.W).unsqueeze(0)
+        model = Pi4.from_pretrained(ckpt).eval().requires_grad_(False)
+
+        def forward(m, x):
+            return m(x, query_frame=0 if args.tracking else None)
+    elif args.arch in ("pi3x", "pi3"):
         sys.path.insert(0, str(CPP / "third_party" / "pi3-src"))
         if args.arch == "pi3x":
             from pi3.models.pi3x import Pi3X as Model
@@ -167,6 +192,7 @@ def main() -> None:
         "device": args.device,
         "weight_dtype": "fp32",
         "H": args.H, "W": args.W, "S": args.S,
+        "tracking": args.tracking,
         "warmup": args.warmup, "repeats": args.repeats,
         "params_M": round(n_par / 1e6, 1),
         "infer_ms_p50": round(statistics.median(times), 1),

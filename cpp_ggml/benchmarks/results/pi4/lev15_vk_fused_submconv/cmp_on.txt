@@ -1,0 +1,12 @@
+  pose16           max 0.04444  med_rel 0.00648  (gate med < 0.053)
+  local_points     max 1.15050  med_rel 0.00861  (gate med < 0.047)
+  conf             max 0.02286  med_rel 0.00433  (gate med < 0.009)
+  points           max 1.10589  med_rel 0.05486  (gate med < 0.49)
+  scale            torch 4.978844  cpp 4.968903  rel 0.00200
+  tracks_2d        max 78.78900  mean 2.360348  (gate mean < 3.6, max < 125)
+  visibility       max 0.20576  mean 0.010037  (gate mean < 0.015, max < 0.3)
+  track_conf       max 0.20799  mean 0.007651  (gate mean < 0.012, max < 0.3)
+  dynamic_mask     max 0.11998  mean 0.003414  (gate mean < 0.01, max < 0.2)
+  tracks_3d        max 1.77772  mean 0.086253  (gate mean < 0.15, max < 2.6)
+  tracks_3d NaN    agree 0.998735  (gate > 0.996)
+  GATE: PASS  [pi4 f16]

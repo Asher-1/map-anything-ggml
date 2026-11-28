@@ -11,7 +11,7 @@ same window / inputs / metric code.
                                   scripts/bench_official_eth3d.py outputs
   recon_comparison.md             this-window numeric table
 
-Usage (PYTHONPATH=/tmp/torch_cuda_lib:<repo>):
+Usage (PYTHONPATH=<repo>; python = a CUDA-torch env, e.g. ~/anaconda3/envs/python3.13/bin/python):
   python3 scripts/compare_reconstruction.py \
       --data-root <...>/eth3d --metadata-dir <...>/metadata [--scene courtyard]
 """

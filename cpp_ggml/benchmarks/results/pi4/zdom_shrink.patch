@@ -1,0 +1,104 @@
+diff --git a/cpp_ggml/src/vggt_graph.cpp b/cpp_ggml/src/vggt_graph.cpp
+index b80d26d..878b4a6 100644
+--- a/cpp_ggml/src/vggt_graph.cpp
++++ b/cpp_ggml/src/vggt_graph.cpp
+@@ -4618,14 +4618,22 @@ struct VGGTRuntime::Pi4Impl : VGGTRuntime::Impl {
+     // (r, c, z) -> slot lookup: the official FlexGEMM neighbour cache uses
+     // a hashmap because the number of distinct z values per (row, col) is
+     // data-dependent (depth edges pool into many z-bins). The z domain is
+-    // nonetheless BOUNDED (kRefinerZDomain), so a direct-address table
+-    // covers every possible cell; a per-build generation stamp replaces
+-    // both clearing and hashing (measured: the unordered_map version cost
+-    // ~250 ms/iteration in refiner_host_idx, ~25% of CUDA end-to-end).
++    // nonetheless BOUNDED, so a direct-address table covers every possible
++    // cell; a per-build generation stamp replaces both clearing and hashing
++    // (measured: the unordered_map version cost ~250 ms/iteration in
++    // refiner_host_idx, ~25% of CUDA end-to-end).
+     // Level 0 needs no table at all (dense pixel grid, direct bin probe).
+-    static constexpr int kRefinerZDomain = 1024;  // z-bin domain [0, N0*256)
++    // The per-level z domain is SHRUNK to the actual bin span: level-l z
++    // values are level-0 bins >> l, so zdom[l] = (bmax-bmin >> l) + 1
++    // covers every reachable cell. Cells beyond it were never addressable
++    // (same bounds check), so slot numbering and every lookup stay
++    // bit-identical while the table drops from Hl*Wl*1024 (512 MB at
++    // level 1 for 512x512) to L3-resident sizes — the random first-touch
++    // writes and the 27-neighbor find_slot probes were DRAM/TLB-bound.
++    static constexpr int kRefinerZDomain = 1024;  // hard cap (span > e^4)
+     struct DACell { uint32_t gen; int slot; };
+-    std::vector<DACell> da_table[5];   // levels 1-4, sized Hl*Wl*ZDomain
++    std::vector<DACell> da_table[5];   // levels 1-4, sized Hl*Wl*zdom[l]
++    int zdom[5] = {0, 0, 0, 0, 0};     // per-level z domain (set per build)
+     uint32_t da_gen = 0;
+     std::vector<int> slot_r[5], slot_c[5], slot_z[5];   // per-slot coordinates
+     std::vector<int> pool_cnt;                          // per-slot member count
+@@ -4677,7 +4685,7 @@ struct VGGTRuntime::Pi4Impl : VGGTRuntime::Impl {
+ 
+     int find_slot(int l, int r, int c, int z) const {
+         if (r < 0 || r >= Hl[l] || c < 0 || c >= Wl[l] ||
+-            z < 0 || z >= kRefinerZDomain) return -1;
++            z < 0 || z >= zdom[l]) return -1;
+         if (l == 0) {
+             // dense pixel grid: slot = pixel index iff its bin matches
+             // (same semantics as the old level-0 hashmap, no table)
+@@ -4685,7 +4693,7 @@ struct VGGTRuntime::Pi4Impl : VGGTRuntime::Impl {
+             return slot_z[0][p] == z ? p : -1;
+         }
+         const DACell& cell =
+-            da_table[l][((size_t)r * Wl[l] + c) * kRefinerZDomain + z];
++            da_table[l][((size_t)r * Wl[l] + c) * zdom[l] + z];
+         return cell.gen == da_gen ? cell.slot : -1;
+     }
+ 
+@@ -5991,7 +5999,18 @@ bool VGGTRuntime::Pi4Impl::build_refiner_slots(
+     // lookup table needed (find_slot(0, ...) is never called — the level-0
+     // neighbor fill probes the dense bin grid directly).
+     da_gen++;
++    // shrink the z domain to the actual bin span (see da_table comment):
++    // level-l z = level-0 bin >> l, so (span >> l) + 1 covers every cell.
++    // zdom[0] keeps the OLD hard-cap semantics: find_slot(0, ...) is called
++    // by the pool fill and must reject z >= 1024 exactly as before.
++    // The table is allocated ONCE at the hard-cap size and only the
++    // Hl*Wl*zdom[l] prefix is addressed: span varies per iteration, and
++    // re-assigning on every size change would zero hundreds of MB per
++    // build (measured 60 ms/iter) — the gen stamp must never be cleared.
++    const int span = bmax - bmin;
++    zdom[0] = std::min(kRefinerZDomain, span + 1);
+     for (int l = 1; l < 5; l++) {
++        zdom[l] = std::min(kRefinerZDomain, (span >> l) + 1);
+         const size_t cells = (size_t)Hl[l] * Wl[l] * kRefinerZDomain;
+         if (da_table[l].size() != cells)
+             da_table[l].assign(cells, DACell{0, -1});  // once; gen stamps
+@@ -6013,6 +6032,12 @@ bool VGGTRuntime::Pi4Impl::build_refiner_slots(
+     // direct-address table covers the full bounded z domain, so the
+     // serial first-touch loop keeps the exact same slot ordering as the
+     // hashmap version (bit-identical indices).
++    // NOTE: a parallel first-touch (atomicMin earliest-parent + sort by
++    // first-touch order, bit-identical numbering) was measured SLOWER:
++    // 53 vs 20 ms/iter — the ft-prefix reset + CAS traffic + touched-sort
++    // + second counting pass cost more than the serial loop saves. The
++    // serial loop is a single dependent chain of L3-resident probes
++    // (after the z-domain shrink); keep it serial.
+     for (int l = 0; l < 4; l++) {
+         n_alive[l + 1] = 0;
+         slot_r[l + 1].clear();
+@@ -6021,16 +6046,16 @@ bool VGGTRuntime::Pi4Impl::build_refiner_slots(
+         for (int t = 0; t < n_alive[l]; t++) {
+             const int r2 = slot_r[l][t] >> 1, c2 = slot_c[l][t] >> 1,
+                       z2 = slot_z[l][t] >> 1;
+-            // z2 >= kRefinerZDomain needs a level-0 bin span > 1024 (a
+-            // depth range wider than e^4 ~ 55x). Such cells were never
++            // z2 >= zdom[l+1] needs a level-0 bin span wider than the
++            // domain (e^4 ~ 55x at the hard cap). Such cells were never
+             // addressable by find_slot (same bounds check), so dropping
+             // them leaves every neighbor/pool/upsample lookup identical;
+             // only the slot NUMBERING of later cells would shift, and no
+             // gate frame set comes close to that depth span.
+-            if (z2 >= kRefinerZDomain) continue;
++            if (z2 >= zdom[l + 1]) continue;
+             DACell& cell =
+                 da_table[l + 1][((size_t)r2 * Wl[l + 1] + c2) *
+-                                kRefinerZDomain + z2];
++                                zdom[l + 1] + z2];
+             if (cell.gen != da_gen) {
+                 const int slot = n_alive[l + 1]++;
+                 cell.gen = da_gen;

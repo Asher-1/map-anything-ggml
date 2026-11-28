@@ -1,0 +1,7 @@
+a443d234a6097df585496995f8f2034c  teaser_off.pose.bin
+f6a2a8410171a7c004f1a7832d40e917  teaser_off.depth.bin
+42fe1f1eb2f858ee31a2779eaa1730d2  teaser_off.conf.bin
+74f81b89f93b7f651702897c77ad9dab  teaser_off.points.bin
+b9c1b58d583d795ffe97d8f59bfd2365  teaser_off.local_points.bin
+fa1d41daebe3eb27fdaf83a101e00525  teaser_off.scale.bin
+8b64c32d144e9fb26288d85f723ab285  teaser_off.pose_raw.bin

@@ -90,8 +90,10 @@ option(GGML_LLAMAFILE "Enable tinyBLAS SGEMM kernels in ggml" ON)
 
 # Apply the local ggml integration patches before we descend into the
 # submodule. They live in third_party/ggml-patches/ and are applied
-# idempotently; zero patches is a valid configuration. See
-# scripts/apply_ggml_patches.sh; it can also be invoked standalone.
+# idempotently; zero patches is a valid configuration. Only top-level
+# *.patch files are applied (currently 0001 generic + 0002 pi4; the old
+# per-lever stack is archived in a subdirectory, see ggml-patches/README.md).
+# See scripts/apply_ggml_patches.sh; it can also be invoked standalone.
 execute_process(
     COMMAND bash ${CMAKE_CURRENT_SOURCE_DIR}/scripts/apply_ggml_patches.sh
     RESULT_VARIABLE _ggml_patch_result
@@ -135,6 +137,11 @@ endif()
 # GGML_* cache vars; these definitions just gate our wiring code.
 if(MAP_GGML_CUDA)
     target_compile_definitions(mapggml PRIVATE MAP_USE_CUDA)
+    # cudaHostRegister for pinned upload staging (pi4 refiner index/feature
+    # buffers). Same shared cudart ggml-cuda links against (GGML_STATIC=OFF).
+    find_package(CUDAToolkit REQUIRED)
+    target_compile_definitions(mapggml PRIVATE MAP_CUDA_HOSTPIN)
+    target_link_libraries(mapggml PRIVATE CUDA::cudart)
 endif()
 if(MAP_GGML_METAL)
     target_compile_definitions(mapggml PRIVATE MAP_USE_METAL)

@@ -1,0 +1,10 @@
+26 sets | mean over sets (lower is better)
+metric                          torch        cuda_dg      cuda_nodg         vulkan            cpu   | cpp-torch rel   sets cpp worse (dg)
+z_depth_abs_rel              0.035417       0.035580       0.035587       0.035470       0.035651   | +0.46%       17/26
+pointmaps_abs_rel            0.050790       0.051247       0.051252       0.051130       0.051362   | +0.90%       17/26
+metric_scale_abs_rel         0.185791       0.191518       0.191512       0.192141       0.190874   | +3.08%       18/26
+pose_ate_rmse                0.012920       0.013011       0.013008       0.012998       0.013054   | +0.70%       14/26
+max over sets of |variant - cuda_dg| / mean(cuda_dg)  -- backend/dg spread in GT-metric terms
+  cuda_nodg    z_depth_abs_rel 4.37e-03  pointmaps_abs_rel 1.59e-03  metric_scale_abs_rel 1.01e-03  pose_ate_rmse 3.87e-03
+  vulkan       z_depth_abs_rel 4.16e-02  pointmaps_abs_rel 2.68e-02  metric_scale_abs_rel 3.68e-02  pose_ate_rmse 4.70e-02
+  cpu          z_depth_abs_rel 1.11e-02  pointmaps_abs_rel 1.37e-02  metric_scale_abs_rel 1.49e-02  pose_ate_rmse 2.08e-02

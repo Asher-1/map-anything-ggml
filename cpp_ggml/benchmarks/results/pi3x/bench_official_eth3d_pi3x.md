@@ -2,18 +2,16 @@
 
 sets evaluated: 130 (10 per scene x 13 scenes)
 
-Official reference (reproduction.md, retrained ckpt, 2-100 views average): AUC 79.53 / ATE 0.009985 / Point Abs 0.026265 / Depth Abs 0.020429
-
 | metric | torch | cpp |
 |--------|--------|--------|
-| metric_scale_abs_rel | 0.250733 | 0.251058 |
-| pointmaps_abs_rel | 0.053340 | 0.053448 |
-| pointmaps_inlier_thres_103 | 0.718657 | 0.717321 |
-| z_depth_abs_rel | 0.036922 | 0.036927 |
-| z_depth_inlier_thres_103 | 0.631935 | 0.631366 |
-| ray_dirs_err_deg | 0.839664 | 0.848328 |
-| pose_ate_rmse | 0.016232 | 0.016280 |
-| pose_auc_5 | 66.923077 | 67.076923 |
-| rot_err_deg | 2.108082 | 2.112673 |
-| center_err | 3.665609 | 3.659379 |
+| metric_scale_abs_rel | 0.250749 | 0.250695 |
+| pointmaps_abs_rel | 0.053339 | 0.053457 |
+| pointmaps_inlier_thres_103 | 0.718662 | 0.717720 |
+| z_depth_abs_rel | 0.036922 | 0.036944 |
+| z_depth_inlier_thres_103 | 0.631932 | 0.630637 |
+| ray_dirs_err_deg | 0.839608 | 0.848331 |
+| pose_ate_rmse | 0.016232 | 0.016259 |
+| pose_auc_5 | 66.923077 | 66.461538 |
+| rot_err_deg | 2.108082 | 2.164970 |
+| center_err | 3.665656 | 3.634045 |
 | rot_auc_30 | 90.282051 | 90.358974 |

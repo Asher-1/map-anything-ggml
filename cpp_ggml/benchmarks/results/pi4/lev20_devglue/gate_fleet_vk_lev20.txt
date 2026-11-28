@@ -1,0 +1,143 @@
+== vggt_omega f16 build-vulkan ==
+  pose_enc         max 0.01085  med_rel 0.00154  (gate med < 0.01)
+  depth            max 0.14281  med_rel 0.00416  (gate med < 0.005)
+  depth_conf       max 0.08026  med_rel 0.00033  (gate med < 0.05)
+  GATE: PASS  [vggt_omega f16]
+== vggt_omega q8_0 build-vulkan ==
+  pose_enc         max 0.02050  med_rel 0.00385  (gate med < 0.03)
+  depth            max 0.17574  med_rel 0.00871  (gate med < 0.015)
+  depth_conf       max 0.05345  med_rel 0.00035  (gate med < 0.15)
+  GATE: PASS  [vggt_omega q8_0]
+== vggt_omega q6_K build-vulkan ==
+  pose_enc         max 0.02497  med_rel 0.00459  (gate med < 0.04)
+  depth            max 0.43669  med_rel 0.02418  (gate med < 0.035)
+  depth_conf       max 0.19548  med_rel 0.00121  (gate med < 0.15)
+  GATE: PASS  [vggt_omega q6_K]
+== pi3 f16 build-vulkan ==
+  pose16           max 0.00213  med_rel 0.00034  (gate med < 0.01)
+  local_points     max 0.10512  med_rel 0.00338  (gate med < 0.01)
+  conf             max 0.41411  med_rel 0.03871  (gate med < 0.1)
+  GATE: PASS  [pi3 f16]
+== pi3 q8_0 build-vulkan ==
+  pose16           max 0.00748  med_rel 0.00100  (gate med < 0.03)
+  local_points     max 0.21074  med_rel 0.00558  (gate med < 0.03)
+  conf             max 0.85285  med_rel 0.04582  (gate med < 0.3)
+  GATE: PASS  [pi3 q8_0]
+== pi3 q5_K build-vulkan ==
+  pose16           max 0.01497  med_rel 0.00429  (gate med < 0.06)
+  local_points     max 0.38326  med_rel 0.05847  (gate med < 0.06)
+  conf             max 2.14596  med_rel 0.24909  (gate med < 0.6)
+  GATE: PASS  [pi3 q5_K]
+== pi3x f16 build-vulkan ==
+  pose16           max 0.00552  med_rel 0.00065  (gate med < 0.01)
+  local_points     max 0.51721  med_rel 0.01321  (gate med < 0.02)
+  conf             max 0.04172  med_rel 0.00724  (gate med < 0.1)
+  scale            torch 0.284635  cpp 0.284614  rel 0.00007
+  GATE: PASS  [pi3x f16]
+== pi3x q8_0 build-vulkan ==
+  pose16           max 0.00664  med_rel 0.00133  (gate med < 0.03)
+  local_points     max 1.28589  med_rel 0.01195  (gate med < 0.06)
+  conf             max 0.13894  med_rel 0.01686  (gate med < 0.3)
+  scale            torch 0.284635  cpp 0.284593  rel 0.00015
+  GATE: PASS  [pi3x q8_0]
+== pi3x q6_K build-vulkan ==
+  pose16           max 0.03339  med_rel 0.00512  (gate med < 0.03)
+  local_points     max 3.39773  med_rel 0.01121  (gate med < 0.06)
+  conf             max 0.52810  med_rel 0.05816  (gate med < 0.3)
+  scale            torch 0.284635  cpp 0.284944  rel 0.00108
+  GATE: PASS  [pi3x q6_K]
+== mapanything f16 build-vulkan ==
+  pose_raw         max 0.00540  med_rel 0.00054  (gate med < 0.01)
+  rays             max 0.00106  med_rel 0.00010  (gate med < 0.01)
+  depth            max 0.88304  med_rel 0.00181  (gate med < 0.01)
+  conf             max 0.00077  med_rel 0.00002  (gate med < 0.01)
+  pts3d            max 0.85765  med_rel 0.00206  (gate med < 0.02)
+  GATE: PASS  [mapanything f16]
+== mapanything q8_0 build-vulkan ==
+  pose_raw         max 0.01459  med_rel 0.00153  (gate med < 0.03)
+  rays             max 0.00191  med_rel 0.00044  (gate med < 0.03)
+  depth            max 1.60566  med_rel 0.00546  (gate med < 0.03)
+  conf             max 0.00332  med_rel 0.00013  (gate med < 0.03)
+  pts3d            max 1.46603  med_rel 0.00765  (gate med < 0.06)
+  GATE: PASS  [mapanything q8_0]
+== mapanything q6_K build-vulkan ==
+  pose_raw         max 0.03138  med_rel 0.00327  (gate med < 0.03)
+  rays             max 0.00113  med_rel 0.00011  (gate med < 0.03)
+  depth            max 2.75908  med_rel 0.00326  (gate med < 0.03)
+  conf             max 0.00233  med_rel 0.00011  (gate med < 0.03)
+  pts3d            max 2.59793  med_rel 0.00342  (gate med < 0.06)
+  GATE: PASS  [mapanything q6_K]
+== vggt f16 build-vulkan ==
+  pose_enc         max 0.00026  med_rel 0.00003  (gate med < 0.005)
+  depth            max 0.07839  med_rel 0.00791  (gate med < 0.012)
+  depth_conf       max 0.07224  med_rel 0.00000  (gate med < 0.03)
+  points           max 0.37679  med_rel 0.00207  (gate med < 0.03)
+  points_conf      max 0.11023  med_rel 0.00681  (gate med < 0.1)
+  GATE: PASS  [vggt f16]
+== vggt q8_0 build-vulkan ==
+  pose_enc         max 0.00220  med_rel 0.00047  (gate med < 0.015)
+  depth            max 0.11297  med_rel 0.01458  (gate med < 0.022)
+  depth_conf       max 0.08889  med_rel 0.00000  (gate med < 0.09)
+  points           max 0.60844  med_rel 0.00384  (gate med < 0.09)
+  points_conf      max 0.09238  med_rel 0.00662  (gate med < 0.3)
+  GATE: PASS  [vggt q8_0]
+== vggt q5_K build-vulkan ==
+  pose_enc         max 0.01712  med_rel 0.00381  (gate med < 0.03)
+  depth            max 0.24795  med_rel 0.05290  (gate med < 0.09)
+  depth_conf       max 0.78447  med_rel 0.00000  (gate med < 0.18)
+  points           max 0.70306  med_rel 0.01366  (gate med < 0.18)
+  points_conf      max 1.01417  med_rel 0.08410  (gate med < 0.6)
+  GATE: PASS  [vggt q5_K]
+== dust3r f16 build-vulkan ==
+  local_points     max 0.00477  med_rel 0.00159  (gate med < 0.02)
+  conf             max 0.01154  med_rel 0.00024  (gate med < 0.1)
+  GATE: PASS  [dust3r f16]
+== dust3r q8_0 build-vulkan ==
+  local_points     max 0.00458  med_rel 0.00254  (gate med < 0.06)
+  conf             max 0.01807  med_rel 0.00039  (gate med < 0.3)
+  GATE: PASS  [dust3r q8_0]
+== dust3r q6_K build-vulkan ==
+  local_points     max 0.02234  med_rel 0.01391  (gate med < 0.06)
+  conf             max 0.07366  med_rel 0.00191  (gate med < 0.3)
+  GATE: PASS  [dust3r q6_K]
+== pi4 f16 build-vulkan ==
+  pose16           max 0.04444  med_rel 0.00648  (gate med < 0.053)
+  local_points     max 0.60984  med_rel 0.00749  (gate med < 0.047)
+  conf             max 0.02286  med_rel 0.00433  (gate med < 0.009)
+  points           max 0.71403  med_rel 0.04737  (gate med < 0.49)
+  scale            torch 4.978844  cpp 4.968903  rel 0.00200
+  tracks_2d        max 78.78900  mean 2.360348  (gate mean < 3.6, max < 125)
+  visibility       max 0.20576  mean 0.010037  (gate mean < 0.015, max < 0.3)
+  track_conf       max 0.20799  mean 0.007651  (gate mean < 0.012, max < 0.3)
+  dynamic_mask     max 0.11998  mean 0.003414  (gate mean < 0.01, max < 0.2)
+  tracks_3d        max 1.77669  mean 0.067587  (gate mean < 0.15, max < 2.6)
+  tracks_3d NaN    agree 0.998735  (gate > 0.996)
+  GATE: PASS  [pi4 f16]
+== pi4 f32 build-vulkan ==
+  pose16           max 0.04282  med_rel 0.00638  (gate med < 0.053)
+  local_points     max 0.65656  med_rel 0.00754  (gate med < 0.047)
+  conf             max 0.02358  med_rel 0.00450  (gate med < 0.009)
+  points           max 0.63441  med_rel 0.04722  (gate med < 0.49)
+  scale            torch 4.978844  cpp 4.967332  rel 0.00231
+  tracks_2d        max 83.09250  mean 2.410964  (gate mean < 3.6, max < 125)
+  visibility       max 0.20350  mean 0.010224  (gate mean < 0.015, max < 0.3)
+  track_conf       max 0.22308  mean 0.007689  (gate mean < 0.012, max < 0.3)
+  dynamic_mask     max 0.12063  mean 0.003380  (gate mean < 0.01, max < 0.2)
+  tracks_3d        max 1.77892  mean 0.070323  (gate mean < 0.15, max < 2.6)
+  tracks_3d NaN    agree 0.998688  (gate > 0.996)
+  GATE: PASS  [pi4 f32]
+== pi4 q8_0 build-vulkan ==
+  pose16           max 0.06762  med_rel 0.00802  (gate med < 0.053)
+  local_points     max 0.81714  med_rel 0.02317  (gate med < 0.047)
+  conf             max 0.02638  med_rel 0.00616  (gate med < 0.009)
+  points           max 0.65717  med_rel 0.06566  (gate med < 0.49)
+  scale            torch 4.978844  cpp 5.127211  rel 0.02980
+  tracks_2d        max 63.53912  mean 1.871910  (gate mean < 3.6, max < 125)
+  visibility       max 0.18575  mean 0.007390  (gate mean < 0.015, max < 0.3)
+  track_conf       max 0.13989  mean 0.005699  (gate mean < 0.012, max < 0.3)
+  dynamic_mask     max 0.11871  mean 0.006090  (gate mean < 0.01, max < 0.2)
+  tracks_3d        max 1.79680  mean 0.075343  (gate mean < 0.15, max < 2.6)
+  tracks_3d NaN    agree 0.999376  (gate > 0.996)
+  GATE: PASS  [pi4 q8_0]
+==================================
+MATRIX: 21/21 PASS, 0 FAIL

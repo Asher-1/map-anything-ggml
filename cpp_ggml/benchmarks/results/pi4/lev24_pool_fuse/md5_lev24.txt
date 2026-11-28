@@ -1,0 +1,24 @@
+# lev24 (11-27), binaries: cuda 70af9220 / vulkan cc3e15f5 (unchanged) / cpu 33228468 / dump ad028535
+# protocol = md5run.sh (warmup 3 / repeats 10) on the 7 geometry files; tracking = md5track.sh (warmup 1 / repeats 2, all 14 output files)
+# arms (same binary): new = default | pool = MAPGGML_NO_TCBIAS=1 | bias = MAPGGML_NO_POOLFUSE=1 | ctl = both off
+# baseline = benchmarks/results/pi4/lev21_fastpath/md5_baseline_default.txt (pre-lev24 build)
+cuda   f16    new 8a70c7395c98278da7eea3d00cf4db20  pool 8a70c7395c98278da7eea3d00cf4db20  bias 8a70c7395c98278da7eea3d00cf4db20  ctl 8a70c7395c98278da7eea3d00cf4db20
+cuda   f32    new 1cb25e791165812b74b40287ee7bea44  pool 1cb25e791165812b74b40287ee7bea44  bias 1cb25e791165812b74b40287ee7bea44  ctl 1cb25e791165812b74b40287ee7bea44
+cuda   q8_0    new 80c35dbd3b8eaae922228c9cd5f75256  pool 80c35dbd3b8eaae922228c9cd5f75256  bias 80c35dbd3b8eaae922228c9cd5f75256  ctl 80c35dbd3b8eaae922228c9cd5f75256
+cuda   f16 --f16-act   new 9e6055f9d33842c1f358a4b1dae9eadf  ctl 9e6055f9d33842c1f358a4b1dae9eadf
+cuda   f32 --f16-act   new 136e794150baefae22f244b9c9a9308f  ctl 136e794150baefae22f244b9c9a9308f
+cuda   q8_0 --f16-act   new a34ce316e0ff81f247d051ba972bc5b4  ctl a34ce316e0ff81f247d051ba972bc5b4
+vulkan f16    88c1fae7b520cc90bf68b231cb5cd5a9   (pool/tc bias are CUDA-only, no control arm)
+vulkan f32    459551e9d2986334f996bd147567f2af   (pool/tc bias are CUDA-only, no control arm)
+vulkan q8_0    30b2b4809a2244a0b496bd4808c3f000   (pool/tc bias are CUDA-only, no control arm)
+vulkan f16 --f16-act   7e5731b0fdbea6eab865dbb943d3bde8
+vulkan f32 --f16-act   d47d7135d09bcca830b3314ef2a289bd
+vulkan q8_0 --f16-act   33055e3f617b81925527ebfc160b0df6
+cpu    f16    1a97a93feda3989ecc7d78c76741bf6a
+cpu    f32    969384fec24bce33dd7e76169df489bd
+cpu    q8_0    4f4e6f45cf76f012a18a79dd20915d74
+cuda --tracking (14 files)  f16 new 7aceaed69b1b8d7b78c854154336eea6 ctl 7aceaed69b1b8d7b78c854154336eea6   f32 new 037fc879840c006769982b390bed7cfd ctl 037fc879840c006769982b390bed7cfd
+                             q8_0 new b69f50523c793ca4ad3fa76ec85379a5 ctl b69f50523c793ca4ad3fa76ec85379a5   f16 --f16-act new 226d40a247f5a217867b3008423fed6c ctl 226d40a247f5a217867b3008423fed6c
+# verdict: every CUDA arm (new / pool / bias / ctl) x f16/f32/q8_0 x default/--f16-act and every
+# --tracking digest is identical; cuda default + f16-act f16, vulkan x6 and cpu f16 also equal the
+# pre-lev24 baseline file. cpu f32/q8_0 have no baseline entry (same unchanged builder, see README).

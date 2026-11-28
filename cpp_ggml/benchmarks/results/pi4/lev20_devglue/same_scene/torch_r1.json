@@ -1,0 +1,27 @@
+{
+  "harness": "torch-official-pi4",
+  "device": "cuda",
+  "weight_dtype": "fp32",
+  "H": 512,
+  "W": 512,
+  "S": 2,
+  "tracking": false,
+  "warmup": 3,
+  "repeats": 10,
+  "params_M": 498.9,
+  "infer_ms_p50": 187.1,
+  "infer_ms_p95": 190.3,
+  "infer_ms_mean": 187.7,
+  "times_ms": [
+    190.5,
+    190.0,
+    185.4,
+    188.0,
+    187.1,
+    186.4,
+    186.9,
+    188.8,
+    186.9,
+    187.2
+  ]
+}

@@ -1,0 +1,372 @@
+diff --git a/include/ggml-cuda.h b/include/ggml-cuda.h
+index 1cd81ee..8f9e8a5 100644
+--- a/include/ggml-cuda.h
++++ b/include/ggml-cuda.h
+@@ -42,6 +42,20 @@ GGML_BACKEND_API void ggml_backend_cuda_unregister_host_buffer(void * buffer);
+ 
+ GGML_BACKEND_API ggml_backend_reg_t ggml_backend_cuda_reg(void);
+ 
++// mapggml: fused submanifold-conv3x3x3 (gather + GEMM) custom-op tag.
++// Build a GGML_OP_CUSTOM node with ggml_custom_4d(ctx, F32, Co, N, 1, 1,
++// args={x F16 {Ci,N}, idx I32 {N*27}, w F32 {27*Ci,Co}}, 3,
++// ggml_cuda_submconv_fun, 1, nullptr); the CUDA backend dispatches it to
++// the native kernel (see ggml-cuda/submconv.cu). Sentinel idx value N
++// contributes a zero row. Only valid on the CUDA backend.
++GGML_BACKEND_API void ggml_cuda_submconv_fun(struct ggml_tensor * dst, int ith, int nth, void * userdata);
++
++// mapggml: tensor-core fused submconv (lev7, mma.m16n8k16 f16). Same
++// custom-op pattern, but src0 x is F16 {Ci, N+1} (row N = sentinel zero
++// row, read directly by the gather) and src2 w is F16 {27*Ci, Co}.
++// Co<=128 only; deeper levels keep the im2col-f16 cuBLAS path.
++GGML_BACKEND_API void ggml_cuda_submconv_tc_fun(struct ggml_tensor * dst, int ith, int nth, void * userdata);
++
+ #ifdef  __cplusplus
+ }
+ #endif
+diff --git a/src/ggml-cuda/ggml-cuda.cu b/src/ggml-cuda/ggml-cuda.cu
+index 7905538..c5e3c6c 100644
+--- a/src/ggml-cuda/ggml-cuda.cu
++++ b/src/ggml-cuda/ggml-cuda.cu
+@@ -47,6 +47,8 @@
+ #include "ggml-cuda/snake.cuh"
+ #include "ggml-cuda/softcap.cuh"
+ #include "ggml-cuda/softmax.cuh"
++#include "ggml-cuda/submconv.cuh"
++#include "ggml-cuda/submconv_tc.cuh"
+ #include "ggml-cuda/ssm-conv.cuh"
+ #include "ggml-cuda/ssm-scan.cuh"
+ #include "ggml-cuda/sum.cuh"
+@@ -2066,6 +2068,24 @@ static void ggml_cuda_mul_mat_id(ggml_backend_cuda_context & ctx, ggml_tensor *
+ 
+ static bool ggml_cuda_compute_forward(ggml_backend_cuda_context & ctx, struct ggml_tensor * dst) {
+     switch (dst->op) {
++        case GGML_OP_CUSTOM:
++            {
++                // mapggml: GGML_OP_CUSTOM nodes tagged with a known CUDA
++                // kernel fun are dispatched natively (stream + CUDA-graph
++                // capture safe); the generic CPU-style callback is never
++                // invoked here.
++                ggml_custom_op_params p;
++                memcpy(&p, dst->op_params, sizeof(p));
++                if (p.fun == ggml_cuda_submconv_fun) {
++                    ggml_cuda_submconv(ctx, dst);
++                    break;
++                }
++                if (p.fun == ggml_cuda_submconv_tc_fun) {
++                    ggml_cuda_submconv_tc(ctx, dst);
++                    break;
++                }
++                return false;
++            }
+         case GGML_OP_ARGMAX:
+             ggml_cuda_argmax(ctx, dst);
+             break;
+@@ -5179,6 +5199,26 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
+             } break;
+         case GGML_OP_OUT_PROD:
+             return op->type == GGML_TYPE_F32 && op->src[0]->type == GGML_TYPE_F32 && op->src[1]->type == GGML_TYPE_F32;
++        case GGML_OP_CUSTOM:
++            {
++                // mapggml: the tagged fused submconv kernels are
++                // supported (x F16 {Ci,N}, idx I32 {N*27}, w F32 {27*Ci,Co};
++                // the tc variant takes x F16 {Ci,N+1} with a sentinel zero
++                // row and w F16)
++                ggml_custom_op_params p;
++                memcpy(&p, op->op_params, sizeof(p));
++                if (p.fun == ggml_cuda_submconv_tc_fun) {
++                    return op->type == GGML_TYPE_F32 &&
++                           op->src[0] != nullptr && op->src[0]->type == GGML_TYPE_F16 &&
++                           op->src[1] != nullptr && op->src[1]->type == GGML_TYPE_I32 &&
++                           op->src[2] != nullptr && op->src[2]->type == GGML_TYPE_F16;
++                }
++                return p.fun == ggml_cuda_submconv_fun &&
++                       op->type == GGML_TYPE_F32 &&
++                       op->src[0] != nullptr && op->src[0]->type == GGML_TYPE_F16 &&
++                       op->src[1] != nullptr && op->src[1]->type == GGML_TYPE_I32 &&
++                       op->src[2] != nullptr && op->src[2]->type == GGML_TYPE_F32;
++            }
+         case GGML_OP_GET_ROWS:
+             {
+                 switch (op->src[0]->type) {
+diff --git a/src/ggml-cuda/submconv.cu b/src/ggml-cuda/submconv.cu
+new file mode 100644
+index 0000000..fec9f71
+--- /dev/null
++++ b/src/ggml-cuda/submconv.cu
+@@ -0,0 +1,255 @@
++#include "submconv.cuh"
++
++// Fused submanifold conv3x3x3: out[t, co] = sum_{k,c} x[idx[t*27+k], c] *
++// w[co, k, c]. Replaces the im2col path (concat zero row -> get_rows ->
++// reshape -> mul_mat), which materializes 27x the activation traffic per
++// conv (7.2 GB write + read at level 0, 512x512 S=2). The gather happens
++// inside the K loop; nothing is materialized.
++//
++// Layout contract (iron rule #4):
++//   src0 x   {Ci, N}  F16  ne0=Ci fastest <=> numpy (N, Ci) row-major
++//   src1 idx {N*27}   I32  flat [t*27+k]; sentinel value N addresses a
++//                    virtual zero row (handled in-kernel, no concat)
++//   src2 w   {27*Ci, Co} F32 flat [(co*27+k)*Ci + c] — the SAME flat
++//                    bytes as the official FlexGEMM (Co, V, Ci) weight
++//   dst      {Co, N}  F32
++//
++// Design (microbench v7/v8, tests/submconv_bench.cu): k-outer / row-batch-
++// inner. A (27, 32, 32) f16 weight chunk is staged in smem ONCE per
++// (co-tile, ci-chunk); each warp owns a contiguous span of output rows
++// and processes them in batches of R=8. Per (chunk, k, batch) the lane's
++// 32 weights are converted to f32 REGISTERS once, then reused across the
++// R rows (x broadcast from smem, no weight LDS in the FMA loop). Cross-
++// ci-chunk accumulation is a global read-modify-write on dst — race-free
++// because warps own disjoint rows and iterate chunks sequentially.
++// v8 occupancy split (SPLIT=true, Ci<=64 only): the 27-k weight tile
++// (54KB) + 4KB acts = 58KB smem fits ONE block per sm_89 SM (100KB) ->
++// 8 warps/SM, poor gather-latency hiding. Staging the k range in TWO
++// halves (14+13) drops smem to 32KB -> 3 blocks/SM. The k sequence per
++// output is UNCHANGED: half 1 stores its f32 partial to dst (exact) and
++// half 2 loads it back as the acc seed, so every fp add keeps its order
++// (Ci=32 verified BIT-EXACT vs v7; Ci=64 differs by <=1-2 ulp from nvcc
++// FMA-contraction choices, maxabs 7e-6 — far below the f16 gate floor).
++// Microbench: lvl0 1.31x, lvl1 1.40x; deeper levels REGRESS (0.7x, extra
++// staging/RMW outweighs occupancy) and stay on the unsplit path — they
++// are compute-bound and dispatch to cuBLAS in production anyway.
++// Dead-row early exit: graph B runs at fixed capacity (10% headroom over
++// the FIRST iteration's active set); later iterations shrink, leaving a
++// sentinel-padded suffix [n_alive, N). A slot is dead iff its self-index
++// idx[t*27+13] == N (k=13 is the (0,0,0) offset; a live slot always finds
++// itself, dead slots are all-sentinel). Dead rows contribute exact zeros,
++// so the gather/FMA loop skips them and chunk 0 writes the zero directly.
++// smem = (SPLIT ? 14 : 27)*32*32 + wpb*R*32 halves (32KB / 58KB at 8 warps).
++// Measured on RTX 4090 vs the im2col path: level0 (N=262144, C=32)
++// ~0.8-1.2ms vs 5.5-7.0ms, level1 (N=65536, C=64) ~1.0ms vs 2.0-2.4ms.
++// Deeper levels are compute-bound (identical FLOPs per conv, shrinking
++// im2col) and stay on cuBLAS — the graph builder dispatches.
++
++#define SUBMCONV_R 8
++#define SUBMCONV_WPB 8
++
++template <int CI, bool SPLIT>
++__global__ void submconv_fused(const __half * __restrict__ x,
++                               const int * __restrict__ idx,
++                               const float * __restrict__ w,
++                               float * __restrict__ out,
++                               int N, int V, int Co) {
++    extern __shared__ __half smem[];
++    const int warp = threadIdx.x / 32;
++    const int lane = threadIdx.x % 32;
++    const int wpb = blockDim.x / 32;
++    const int KH = SPLIT ? (V + 1) / 2 : V;   // staged k range per pass
++    __half * sw = smem;                          // [k<KH][cc][co] f16 chunk
++    __half * sx = smem + (size_t) KH * 32 * 32    // per-warp [R][32] acts
++                + (size_t) warp * SUBMCONV_R * 32;
++    const int nwarps = gridDim.x * wpb;
++    const int wid = blockIdx.x * wpb + warp;
++    const int rpw = (N + nwarps - 1) / nwarps;   // rows per warp
++    const int tbeg = wid * rpw;
++    if (tbeg >= N) {
++        return;
++    }
++    const int tend = min(tbeg + rpw, N);
++    for (int co0 = 0; co0 < Co; co0 += 32) {
++        const int tile = Co - co0 < 32 ? Co - co0 : 32;
++        for (int ci0 = 0; ci0 < CI; ci0 += 32) {
++            // SPLIT: two staging passes (k 0..13, then 14..26); the k
++            // order per output element is identical to the unsplit path
++            for (int half = 0; half < (SPLIT ? 2 : 1); half++) {
++                const int kb = half * KH;
++                const int kn = min(KH, V - kb);
++                // stage once per (co-tile, ci-chunk, half); cc fastest
++                // matches the global (Co,V,Ci) contiguity (coalesced f32
++                // reads, f16 smem writes at stride 32 halves = 2-way
++                // bank conflict)
++                for (int i = threadIdx.x; i < kn * 32 * 32; i += blockDim.x) {
++                    const int cc = i % 32, co = (i / 32) % 32, k = i / (32 * 32);
++                    sw[(size_t) k * 1024 + cc * 32 + co] = __float2half(
++                        w[((size_t) (co0 + co) * V + (kb + k)) * CI + ci0 + cc]);
++                }
++                __syncthreads();
++                for (int tb = tbeg; tb < tend; tb += SUBMCONV_R) {
++                    const int rows = min(SUBMCONV_R, tend - tb);
++                    // dead rows form a suffix of the batch (active sets are
++                    // prefix-contiguous): scan back to the last live row
++                    int lv = rows;
++                    while (lv > 0 && idx[(size_t) (tb + lv - 1) * V + 13] == N) {
++                        lv--;
++                    }
++                    float acc[SUBMCONV_R];
++                    if (SPLIT && half == 1) {
++                        // seed with the exact f32 partial from half 0
++                        // (same warp wrote it; rows are warp-disjoint)
++                        if (lane < tile) {
++#pragma unroll
++                            for (int r = 0; r < SUBMCONV_R; r++) {
++                                acc[r] = out[(size_t) (tb + r) * Co + co0 + lane];
++                            }
++                        }
++                    } else {
++#pragma unroll
++                        for (int r = 0; r < SUBMCONV_R; r++) {
++                            acc[r] = 0.f;
++                        }
++                    }
++                    for (int k = 0; k < kn && lv > 0; k++) {
++                        // gather lv rows' k-th neighbor chunk (R*16 half2);
++                        // the sentinel index N contributes an exact zero row
++                        for (int j = lane; j < SUBMCONV_R * 16; j += 32) {
++                            const int r = j >> 4, c2 = j & 15;
++                            if (r < lv) {
++                                const int nb = idx[(size_t) (tb + r) * V + kb + k];
++                                if (nb == N) {
++                                    ((__half2 *) sx)[(size_t) r * 16 + c2] =
++                                        __float2half2_rn(0.f);
++                                } else {
++                                    const __half2 * xr = (const __half2 *) (
++                                        x + (size_t) nb * CI + ci0);
++                                    ((__half2 *) sx)[(size_t) r * 16 + c2] = xr[c2];
++                                }
++                            }
++                        }
++                        __syncwarp();
++                        // convert this k's 32 weights ONCE into registers
++                        float wr[32];
++#pragma unroll
++                        for (int c = 0; c < 32; c++) {
++                            wr[c] = __half2float(
++                                sw[(size_t) k * 1024 + c * 32 + lane]);
++                        }
++                        if (lane < tile) {
++#pragma unroll
++                            for (int r = 0; r < SUBMCONV_R; r++) {
++                                if (r >= lv) {
++                                    break;
++                                }
++                                const __half2 * xr = (const __half2 *) (sx + r * 32);
++#pragma unroll
++                                for (int c = 0; c < 16; c++) {
++                                    float2 xv = __half22float2(xr[c]);
++                                    acc[r] += xv.x * wr[2 * c]
++                                            + xv.y * wr[2 * c + 1];
++                                }
++                            }
++                        }
++                        __syncwarp();
++                    }
++                    if (lane < tile) {
++                        for (int r = 0; r < rows; r++) {
++                            float * o = out + (size_t) (tb + r) * Co + co0 + lane;
++                            if (r >= lv) {
++                                // dead row: exact zero (chunk 0 must write it —
++                                // gallocr may recycle dirty buffers; later
++                                // chunks/halves must not RMW)
++                                if (ci0 == 0 && half == 0) {
++                                    *o = 0.f;
++                                }
++                            } else if (SPLIT && half == 1) {
++                                // acc already contains the seeded partial
++                                // -> ASSIGN (+= would double-count)
++                                *o = acc[r];
++                            } else if (ci0 == 0 && half == 0) {
++                                *o = acc[r];
++                            } else {
++                                *o += acc[r];
++                            }
++                        }
++                    }
++                }
++                __syncthreads();
++            }
++        }
++    }
++}
++
++void ggml_cuda_submconv(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
++    const ggml_tensor * x   = dst->src[0];
++    const ggml_tensor * idx = dst->src[1];
++    const ggml_tensor * w   = dst->src[2];
++    GGML_ASSERT(x->type == GGML_TYPE_F16);
++    GGML_ASSERT(idx->type == GGML_TYPE_I32);
++    GGML_ASSERT(w->type == GGML_TYPE_F32);
++    GGML_ASSERT(ggml_is_contiguous(x) && ggml_is_contiguous(idx) &&
++                ggml_is_contiguous(w) && ggml_is_contiguous(dst));
++    const int CI = (int) x->ne[0];
++    const int N  = (int) x->ne[1];
++    const int V  = (int) (idx->ne[0] / N);
++    const int Co = (int) dst->ne[0];
++    GGML_ASSERT(w->ne[0] == (int64_t) V * CI && w->ne[1] == Co);
++    GGML_ASSERT(dst->ne[1] == N && V == 27);
++
++    const int threads = SUBMCONV_WPB * 32;
++    int blocks = (N + SUBMCONV_WPB * SUBMCONV_R - 1) /
++                 (SUBMCONV_WPB * SUBMCONV_R);
++    if (blocks > 1024) {
++        blocks = 1024;   // amortize the one-time weight staging per block
++    }
++    if (blocks < 1) {
++        blocks = 1;
++    }
++    // Ci<=64 (levels 0/1, the gather-bound fused dispatch) takes the
++    // k-half split: 32KB smem -> 3 blocks/SM vs 58KB -> 1. Deeper Ci
++    // keeps the unsplit tile (the split's extra staging/RMW regresses
++    // there; production dispatches them to cuBLAS anyway).
++    const bool split = CI <= 64;
++    const int kh = split ? (V + 1) / 2 : V;
++    const size_t smem = ((size_t) kh * 32 * 32 +
++                         (size_t) SUBMCONV_WPB * SUBMCONV_R * 32) * sizeof(__half);
++    cudaStream_t stream = ctx.stream();
++
++#define SUBMCONV_LAUNCH(CI_VAL, SPLIT_VAL)                                   \
++    do {                                                                     \
++        static bool attr_set = false;                                        \
++        if (!attr_set) {                                                     \
++            CUDA_CHECK(cudaFuncSetAttribute(submconv_fused<CI_VAL, SPLIT_VAL>, \
++                cudaFuncAttributeMaxDynamicSharedMemorySize, 99 * 1024));    \
++            attr_set = true;                                                 \
++        }                                                                    \
++        submconv_fused<CI_VAL, SPLIT_VAL><<<blocks, threads, smem, stream>>>( \
++            (const __half *) x->data, (const int *) idx->data,               \
++            (const float *) w->data, (float *) dst->data, N, V, Co);         \
++    } while (0)
++
++    switch (CI) {
++        case 32:  SUBMCONV_LAUNCH(32, true);   break;
++        case 64:  SUBMCONV_LAUNCH(64, true);   break;
++        case 128: SUBMCONV_LAUNCH(128, false); break;
++        case 256: SUBMCONV_LAUNCH(256, false); break;
++        case 512: SUBMCONV_LAUNCH(512, false); break;
++        default:
++            GGML_ABORT("submconv: unsupported Ci=%d", CI);
++    }
++#undef SUBMCONV_LAUNCH
++}
++
++// Generic-custom-op entry: never actually invoked on CUDA (the backend
++// dispatches on the fun tag before calling it); exists so the node is
++// also well-defined if a CPU backend ever evaluates it (it would be a
++// no-op error — the graph builder only emits this node for CUDA).
++void ggml_cuda_submconv_fun(ggml_tensor * dst, int ith, int nth, void * userdata) {
++    GGML_UNUSED(dst);
++    GGML_UNUSED(ith);
++    GGML_UNUSED(nth);
++    GGML_UNUSED(userdata);
++    GGML_ABORT("submconv custom op evaluated outside the CUDA backend");
++}
+\ No newline at end of file
+diff --git a/src/ggml-cuda/submconv.cuh b/src/ggml-cuda/submconv.cuh
+new file mode 100644
+index 0000000..a0fb222
+--- /dev/null
++++ b/src/ggml-cuda/submconv.cuh
+@@ -0,0 +1,13 @@
++#pragma once
++
++#include "common.cuh"
++
++// Fused submanifold-conv3x3x3 (gather + GEMM) for the pi4 DepthRefiner.
++// Declared here so ggml-cuda.cu can dispatch GGML_OP_CUSTOM nodes whose
++// op_params.fun == ggml_cuda_submconv_fun (the function pointer is the
++// tag; the CPU backend would call the same pointer as a generic custom
++// op, but the graph builder only emits this node on the CUDA backend).
++void ggml_cuda_submconv(ggml_backend_cuda_context & ctx, ggml_tensor * dst);
++
++// Tag stored in ggml_custom_op_params.fun by the graph builder.
++void ggml_cuda_submconv_fun(ggml_tensor * dst, int ith, int nth, void * userdata);
+\ No newline at end of file

@@ -1,0 +1,21 @@
+ptxas info    : 26792 bytes gmem, 88 bytes cmem[4]
+ptxas info    : Compiling entry function '_Z15submconv_tc_v13ILi128ELi4EEvPK6__halfPKiS2_Pfiii' for 'sm_89'
+ptxas info    : Function properties for _Z15submconv_tc_v13ILi128ELi4EEvPK6__halfPKiS2_Pfiii
+    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
+ptxas info    : Used 153 registers, used 0 barriers, 396 bytes cmem[0]
+ptxas info    : Compiling entry function '_Z15submconv_tc_v13ILi128ELi2EEvPK6__halfPKiS2_Pfiii' for 'sm_89'
+ptxas info    : Function properties for _Z15submconv_tc_v13ILi128ELi2EEvPK6__halfPKiS2_Pfiii
+    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
+ptxas info    : Used 92 registers, used 0 barriers, 396 bytes cmem[0]
+ptxas info    : Compiling entry function '_Z15submconv_tc_v13ILi64ELi2EEvPK6__halfPKiS2_Pfiii' for 'sm_89'
+ptxas info    : Function properties for _Z15submconv_tc_v13ILi64ELi2EEvPK6__halfPKiS2_Pfiii
+    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
+ptxas info    : Used 92 registers, used 0 barriers, 396 bytes cmem[0]
+ptxas info    : Compiling entry function '_Z15submconv_tc_v11ILi32EEvPK6__halfPKiS2_Pfii' for 'sm_89'
+ptxas info    : Function properties for _Z15submconv_tc_v11ILi32EEvPK6__halfPKiS2_Pfii
+    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
+ptxas info    : Used 58 registers, used 0 barriers, 392 bytes cmem[0]
+/tmp/p5/lev24/oldsrc/submconv_tc.cu: In function ‘void ggml_cuda_submconv_tc_fun(ggml_tensor*, int, int, void*)’:
+/tmp/p5/lev24/oldsrc/submconv_tc.cu:365:6: warning: function might be candidate for attribute ‘noreturn’ [-Wsuggest-attribute=noreturn]
+  365 | void ggml_cuda_submconv_tc_fun(ggml_tensor * dst, int ith, int nth, void * userdata) {
+      |      ^~~~~~~~~~~~~~~~~~~~~~~~~

@@ -1,0 +1,6 @@
+base cuda f16 8a70c7395c98278da7eea3d00cf4db20
+base vulkan f16 88c1fae7b520cc90bf68b231cb5cd5a9
+base cuda f32 1cb25e791165812b74b40287ee7bea44
+base vulkan f32 459551e9d2986334f996bd147567f2af
+base cuda q8_0 80c35dbd3b8eaae922228c9cd5f75256
+base vulkan q8_0 30b2b4809a2244a0b496bd4808c3f000

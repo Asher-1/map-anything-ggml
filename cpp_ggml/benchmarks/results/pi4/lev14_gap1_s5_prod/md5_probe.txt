@@ -1,0 +1,11 @@
+      3 f365282f3464e2d52826999162d55dce  <- conf
+      3 2937bf97063071f5724c36004157f92a  <- depth
+      3 cda3699aac4b4496edabe94662e16901  <- local_points
+      3 e0191e06290210026d4c3cf5bad77e22  <- points
+      3 0cc77cbe1a9f4e47fbef95fb08728ceb  <- pose
+      3 81d5281e3b0bdfbd69e495a96ee73dd7  <- pose_raw
+      3 430b12d69c3a606b9b89b28d0a2a0eef  <- scale
+kart_on total 330.9 {'build_b': 7.48, 'fill_conv0': 0.0, 'fill_convp': 0.0, 'fill_feat': 0.0, 'fill_pool': 0.0, 'fill_up': 0.0, 'get': 1.31, 'host_idx': 12.99, 'idx_bins': 3.38, 'idx_fill': 1.79, 'idx_lvl0': 0.0, 'idx_pool': 3.52, 'idx_slots': 11.2, 'upload': 0.0, 'upload_cond': 3.93, 'vk_fill': 1.79, 'vk_idx_iters': 6.0}
+kart_off total 599.4 {'build_b': 7.6, 'fill_conv0': 0.01, 'fill_convp': 24.23, 'fill_feat': 4.69, 'fill_pool': 15.53, 'fill_up': 4.51, 'get': 1.29, 'host_idx': 230.19, 'idx_bins': 1.95, 'idx_fill': 48.97, 'idx_lvl0': 152.52, 'idx_pool': 26.73, 'idx_slots': 181.22, 'upload': 43.95, 'upload_cond': 3.35, 'vk_fill': 0.0, 'vk_idx_iters': 0.0}
+s5_on total 434.9 {'build_b': 9.57, 'fill_conv0': 0.0, 'fill_convp': 0.0, 'fill_feat': 0.0, 'fill_pool': 0.0, 'fill_up': 0.0, 'get': 1.48, 'host_idx': 15.07, 'idx_bins': 3.93, 'idx_fill': 1.86, 'idx_lvl0': 0.0, 'idx_pool': 3.47, 'idx_slots': 13.2, 'upload': 0.0, 'upload_cond': 3.1, 'vk_fill': 1.86, 'vk_idx_iters': 6.0}
+s5_off total 705.8 {'build_b': 9.16, 'fill_conv0': 0.01, 'fill_convp': 11.87, 'fill_feat': 4.55, 'fill_pool': 7.63, 'fill_up': 3.04, 'get': 1.32, 'host_idx': 242.97, 'idx_bins': 2.02, 'idx_fill': 27.09, 'idx_lvl0': 203.86, 'idx_pool': 9.98, 'idx_slots': 215.88, 'upload': 34.74, 'upload_cond': 3.0, 'vk_fill': 0.0, 'vk_idx_iters': 0.0}

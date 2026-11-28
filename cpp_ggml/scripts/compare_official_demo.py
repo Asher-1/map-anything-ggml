@@ -15,7 +15,7 @@ Verdict levels per tensor:
   float-equal     same shape; max_abs / median_rel reported
   mismatch        different shape
 
-Usage (PYTHONPATH=/tmp/torch_cuda_lib:<repo>):
+Usage (PYTHONPATH=<repo>; python = a CUDA-torch env, e.g. ~/anaconda3/envs/python3.13/bin/python):
   python3 scripts/compare_official_demo.py --images a.jpg b.jpg \
       --out-dir /tmp/demo_compare \
       [--gguf models/gguf/vggt-omega-1b-512-f16.gguf] [--quant f16]

@@ -1,0 +1,129 @@
+diff --git a/include/ggml.h b/include/ggml.h
+index 85a1ae7..1e3056c 100644
+--- a/include/ggml.h
++++ b/include/ggml.h
+@@ -1728,6 +1728,15 @@ extern "C" {
+             struct ggml_tensor  * a,  // data
+             struct ggml_tensor  * b); // row indices
+ 
++    // ggml_get_rows with an explicit result type (e.g. F16 to keep gathered
++    // activations half-width). Backend support varies: CUDA handles F32/F16/
++    // BF16/I32 results; the CPU path only supports the ggml_get_rows default.
++    GGML_API struct ggml_tensor * ggml_get_rows_typed(
++            struct ggml_context * ctx,
++            struct ggml_tensor  * a,  // data
++            struct ggml_tensor  * b,  // row indices
++            enum ggml_type        type); // result type
++
+     GGML_API struct ggml_tensor * ggml_get_rows_back(
+             struct ggml_context * ctx,
+             struct ggml_tensor  * a,  // gradients of ggml_get_rows result
+diff --git a/src/ggml-cuda/getrows.cu b/src/ggml-cuda/getrows.cu
+index 6b36b8f..a487f14 100644
+--- a/src/ggml-cuda/getrows.cu
++++ b/src/ggml-cuda/getrows.cu
+@@ -73,7 +73,7 @@ template<typename src0_t, typename dst_t>
+ static __global__ void k_get_rows_float(
+         const src0_t * src0_ptr, const int32_t * src1_ptr, dst_t * dst_ptr,
+         const int64_t ne00, /*const int64_t ne01, const int64_t ne02, const int64_t ne03,*/
+-        /*const int64_t ne10,*/ const int64_t ne11, const uint3 ne12_fdv, /*const int64_t ne13,*/
++        const int64_t ne10, const int64_t ne11, const uint3 ne12_fdv, /*const int64_t ne13,*/
+         /*const size_t s0,*/ const size_t s1, const size_t s2, const size_t s3,
+         /*const size_t nb00,*/ const size_t nb01, const size_t nb02, const size_t nb03,
+         const size_t s10, const size_t s11, const size_t s12/*, const size_t s13*/) {
+@@ -85,18 +85,23 @@ static __global__ void k_get_rows_float(
+     ggml_cuda_pdl_sync();
+     for (int64_t z = blockIdx.z; z < ne11*(int64_t)ne12_fdv.z; z += gridDim.z) {
+         // The x and y dimensions of the grid are swapped because the maximum allowed grid size for x is higher.
+-        const int i10 = blockIdx.x;
++        // i10 grid-strides: narrow-row gathers (e.g. sparse-conv im2col with
++        // ne10 = cap*27 ~ 1e6 rows of 128 channels) are block-dispatch bound
++        // when every row gets its own block; a capped grid amortizes the
++        // GigaThread launch cost over many rows per block.
+         const uint2 dm = fast_div_modulo((uint32_t)z, ne12_fdv);
+         const int i11 = dm.x;
+         const int i12 = dm.y;
+ 
+-        const int i01 = src1[i10*s10 + i11*s11 + i12*s12];
++        for (int64_t i10 = blockIdx.x; i10 < ne10; i10 += gridDim.x) {
++            const int i01 = src1[i10*s10 + i11*s11 + i12*s12];
+ 
+-        dst_t * GGML_CUDA_RESTRICT dst_row = dst + i10*s1 + i11*s2 + i12*s3;
+-        const src0_t * GGML_CUDA_RESTRICT src0_row = (const src0_t *)((const char *) src0 + i01*nb01 + i11*nb02 + i12*nb03);
++            dst_t * GGML_CUDA_RESTRICT dst_row = dst + i10*s1 + i11*s2 + i12*s3;
++            const src0_t * GGML_CUDA_RESTRICT src0_row = (const src0_t *)((const char *) src0 + i01*nb01 + i11*nb02 + i12*nb03);
+ 
+-        for (int64_t i00 = blockIdx.y*blockDim.x + threadIdx.x; i00 < ne00; i00 += gridDim.y*blockDim.x) {
+-            dst_row[i00] = ggml_cuda_cast<dst_t>(src0_row[i00]);
++            for (int64_t i00 = blockIdx.y*blockDim.x + threadIdx.x; i00 < ne00; i00 += gridDim.y*blockDim.x) {
++                dst_row[i00] = ggml_cuda_cast<dst_t>(src0_row[i00]);
++            }
+         }
+     }
+ }
+@@ -259,7 +264,12 @@ static void get_rows_cuda_float(
+         const int64_t ne00v = ne00 / VEC;
+         const int64_t vec_block_num_y = (ne00v + CUDA_GET_ROWS_BLOCK_SIZE - 1) / CUDA_GET_ROWS_BLOCK_SIZE;
+         const bool enough_blocks = vec_block_num_y * ne10 * ne11 * ne12 >= 128;
+-        const bool can_vec = VEC > 1 && enough_blocks &&
++        // int4-per-lane vectorization only pays off when a row fills at least
++        // one full block of lanes; narrow rows (e.g. 128-channel f16 feature
++        // gathers = 16 int4) leave 240/256 lanes idle and lose to the
++        // elementwise kernel (pi4 sparse-refiner im2col: 52 -> ~18 ms/run).
++        const bool wide_rows = ne00v >= CUDA_GET_ROWS_BLOCK_SIZE;
++        const bool can_vec = VEC > 1 && enough_blocks && wide_rows &&
+             (ne00 % VEC == 0) &&
+             (nb01 % 16 == 0) && (nb02 % 16 == 0) && (nb03 % 16 == 0) &&
+             (nb1  % 16 == 0) && (nb2  % 16 == 0) && (nb3  % 16 == 0) &&
+@@ -280,13 +290,15 @@ static void get_rows_cuda_float(
+     }
+ 
+     const int block_num_y = (ne00 + CUDA_GET_ROWS_BLOCK_SIZE - 1) / CUDA_GET_ROWS_BLOCK_SIZE;
+-    const dim3 block_nums(ne10, MIN(block_num_y, UINT16_MAX), MIN(ne11*ne12, UINT16_MAX));
++    // cap the row grid: with the i10 grid-stride loop extra blocks only add
++    // dispatch overhead (8192 blocks x 256 threads >> resident capacity)
++    const dim3 block_nums(MIN(ne10, (int64_t) 8192), MIN(block_num_y, UINT16_MAX), MIN(ne11*ne12, UINT16_MAX));
+ 
+     const ggml_cuda_kernel_launch_params launch_params = ggml_cuda_kernel_launch_params{block_nums, block_dims, 0, stream};
+     ggml_cuda_kernel_launch(k_get_rows_float<src0_t, dst_t>, launch_params,
+         src0_d, src1_d, dst_d,
+         ne00, /*ne01, ne02, ne03,*/
+-        /*ne10,*/ ne11, ne12_fdv, /*ne13,*/
++        ne10, ne11, ne12_fdv, /*ne13,*/
+         /* s0,*/ s1, s2, s3,
+         /* nb00,*/ nb01, nb02, nb03,
+         s10, s11, s12/*, s13*/);
+diff --git a/src/ggml.c b/src/ggml.c
+index 5ef03e1..9463494 100644
+--- a/src/ggml.c
++++ b/src/ggml.c
+@@ -3955,16 +3955,24 @@ struct ggml_tensor * ggml_get_rows(
+         struct ggml_context * ctx,
+         struct ggml_tensor  * a,
+         struct ggml_tensor  * b) {
+-    GGML_ASSERT(a->ne[2] == b->ne[1]);
+-    GGML_ASSERT(a->ne[3] == b->ne[2]);
+-    GGML_ASSERT(b->ne[3] == 1);
+-    GGML_ASSERT(b->type == GGML_TYPE_I32);
+-
+     // TODO: implement non F32 return
+     enum ggml_type type = GGML_TYPE_F32;
+     if (a->type == GGML_TYPE_I32) {
+         type = a->type;
+     }
++    return ggml_get_rows_typed(ctx, a, b, type);
++}
++
++struct ggml_tensor * ggml_get_rows_typed(
++        struct ggml_context * ctx,
++        struct ggml_tensor  * a,
++        struct ggml_tensor  * b,
++        enum ggml_type        type) {
++    GGML_ASSERT(a->ne[2] == b->ne[1]);
++    GGML_ASSERT(a->ne[3] == b->ne[2]);
++    GGML_ASSERT(b->ne[3] == 1);
++    GGML_ASSERT(b->type == GGML_TYPE_I32);
++
+     struct ggml_tensor * result = ggml_new_tensor_4d(ctx, type, a->ne[0], b->ne[0], b->ne[1], b->ne[2]);
+ 
+     result->op     = GGML_OP_GET_ROWS;

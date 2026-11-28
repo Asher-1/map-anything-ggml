@@ -1,0 +1,86 @@
+{
+  "cli": "build-cuda/bin/vggt-cli",
+  "model": "pi4",
+  "H": 512,
+  "W": 512,
+  "S": 2,
+  "repeats": 7,
+  "warmup": 2,
+  "tracking": false,
+  "f16_act": false,
+  "entries": {
+    "f16": {
+      "backend": "CUDA0",
+      "inference_ms": {
+        "p50": 228.23,
+        "p95": 237.67,
+        "mean": 229.78
+      },
+      "stage_ms": {
+        "stage1_backbone": 67.89,
+        "stage2_aggregator": 0.0,
+        "stage3_heads": 0.0
+      },
+      "iterations_ms": [
+        228.19,
+        228.23,
+        228.31,
+        230.25,
+        228.01,
+        227.84,
+        237.67
+      ],
+      "samples": [
+        {
+          "backend": "CUDA0",
+          "S": 2,
+          "H": 512,
+          "W": 512,
+          "image_size": 512,
+          "resize_mode": "balanced",
+          "timing_ms": {
+            "load_model": 772.48,
+            "preprocess": 3.8,
+            "build_graphs": 560.91,
+            "inference_total": 237.67,
+            "refiner_build_b": 4.76,
+            "refiner_fill_conv0": 0.0,
+            "refiner_fill_convp": 0.0,
+            "refiner_fill_feat": 0.0,
+            "refiner_fill_pool": 0.0,
+            "refiner_fill_up": 0.0,
+            "refiner_get": 0.92,
+            "refiner_host_idx": 5.82,
+            "refiner_idx_bins": 0.0,
+            "refiner_idx_fill": 2.19,
+            "refiner_idx_lvl0": 0.0,
+            "refiner_idx_pool": 0.0,
+            "refiner_idx_slots": 3.64,
+            "refiner_upload": 0.0,
+            "refiner_upload_cond": 2.97,
+            "stage1_backbone": 67.88,
+            "stage2_point_head": 65.24,
+            "stage3_refiner": 80.36,
+            "write_outputs": 7.53,
+            "end_to_end": 3511.89,
+            "warmup": 2.0,
+            "repeats": 7.0,
+            "inference_p50": 228.23,
+            "inference_p95": 237.67,
+            "inference_mean": 229.78,
+            "stage1_p50": 67.89,
+            "iterations_ms": [
+              228.19,
+              228.23,
+              228.31,
+              230.25,
+              228.01,
+              227.84,
+              237.67
+            ]
+          }
+        }
+      ]
+    }
+  }
+}

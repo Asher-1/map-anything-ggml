@@ -1,0 +1,52 @@
+== nsys/ctl.sqlite (whole run, 8 inferences)
+total kernels 51243  busy 1215.1 ms
+  168.32 ms    760  im2col_kernel
+  166.82 ms    384  submconv_tc_v13
+  144.56 ms  21280  k_bin_bcast
+   92.73 ms   2160  k_get_rows_float
+   87.83 ms   1072  ampere_h1688gemm_128x128_ldg8_stages_32x1_tn
+   81.12 ms   5691  cpy_scalar_contiguous
+   63.65 ms   4040  concat_cont
+   56.33 ms    384  ampere_h16816gemm_128x128_ldg8_stages_64x3_tn
+   55.87 ms    192  submconv_tc_v11
+   49.64 ms   1920  norm_t
+   47.73 ms   1632  ampere_h16816gemm_256x128_ldg8_stages_32x3_tn
+== nsys/new.sqlite (whole run, 8 inferences)
+total kernels 47979  busy 1193.3 ms
+  171.33 ms    760  im2col_kernel
+  160.56 ms    384  submconv_tc_v13
+  143.60 ms  19360  k_bin_bcast
+   90.14 ms   1072  ampere_h1688gemm_128x128_ldg8_stages_32x1_tn
+   85.43 ms   5691  cpy_scalar_contiguous
+   66.59 ms    192  submconv_tc_v11
+   63.14 ms   4040  concat_cont
+   56.15 ms    624  k_get_rows_float
+   49.77 ms    384  ampere_h16816gemm_128x128_ldg8_stages_64x3_tn
+   48.83 ms   1920  norm_t
+   48.05 ms   1632  ampere_h16816gemm_256x128_ldg8_stages_32x3_tn
+== nsys/ctl_b.sqlite (whole run, 8 inferences)
+total kernels 51243  busy 1257.1 ms
+  177.02 ms    760  im2col_kernel
+  168.51 ms    384  submconv_tc_v13
+  150.93 ms  21280  k_bin_bcast
+   89.99 ms   2160  k_get_rows_float
+   89.33 ms   5691  cpy_scalar_contiguous
+   88.57 ms   1072  ampere_h1688gemm_128x128_ldg8_stages_32x1_tn
+   66.33 ms   4040  concat_cont
+   61.56 ms    384  ampere_h16816gemm_128x128_ldg8_stages_64x3_tn
+   56.20 ms    192  submconv_tc_v11
+   49.66 ms   1632  ampere_h16816gemm_256x128_ldg8_stages_32x3_tn
+   48.13 ms   1920  norm_t
+== nsys/new_b.sqlite (whole run, 8 inferences)
+total kernels 47979  busy 1178.6 ms
+  168.37 ms    384  submconv_tc_v13
+  163.11 ms    760  im2col_kernel
+  135.42 ms  19360  k_bin_bcast
+   87.91 ms   5691  cpy_scalar_contiguous
+   86.76 ms   1072  ampere_h1688gemm_128x128_ldg8_stages_32x1_tn
+   68.85 ms    192  submconv_tc_v11
+   62.80 ms   4040  concat_cont
+   55.67 ms    624  k_get_rows_float
+   48.61 ms    384  ampere_h16816gemm_128x128_ldg8_stages_64x3_tn
+   46.97 ms   1632  ampere_h16816gemm_256x128_ldg8_stages_32x3_tn
+   45.87 ms   1920  norm_t

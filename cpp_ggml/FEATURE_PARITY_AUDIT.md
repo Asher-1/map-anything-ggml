@@ -44,6 +44,19 @@ f32 / f16 / q8_0 / q6_K (q5_K removed 2026-09-30, dominated by q6_K).
 | pi3x: metric scale head (`.scale.bin`) + ConvHead regression chain | ✅ (gate 12/12 + paper protocol pinned on 13 scenes <= 0.0021) |
 | Multi-view | ✅ |
 
+## 3a. pi4 (yyfz233/Pi4)
+
+| Official feature | C++ status |
+|---|---|
+| custom ViT encoder (periodic 2D rotary pairs (i,i+32), blocks 11/17 dual-scale + 2048→1024 projection) | ✅ (encoder rel 0.54% vs bf16-autocast ref = the bf16 floor) |
+| 16-step gated geometry decoder (TimeGates on attn/ff/output residual terms) | ✅ (gate semantics verified against official Block.forward; dec/readout 9-16% max = bf16 2048-sum accumulation) |
+| CameraHead (SVD orthogonalization) / MetricHead (exp scale) | ✅ (host double-precision Jacobi SVD == torch fp32 svd; pose16 max 0.029 gate floor) |
+| PointHead ConvPyramid (PixelShuffle c-major + ConfidenceHead) | ✅ (phead rel 5% vs bf16 ref) |
+| DepthRefiner: FlexGEMM sparse 3D-conv UNet, 3 iterations | ✅ zero-ggml-patch: host hash-map active sets + neighbor/pool/up index tables + get_rows/mul_mat submconv; REFDIR isolated parity **1e-3** vs torch with identical inputs; dynamic graph-B rebuild on active-set change |
+| viewer `pi4_scene_v1` via save_visualization | ✅ export script reuses the OFFICIAL code; scene.json structurally identical to example.py; served viewer verified in-browser (299.5k points, 0 console errors) |
+| motion_decoder / tracker / motion_mask (tracking) | ✅ phase 2: converter 1559 tensors (mdec./trk./mmask. 712 tensors / 134.9M); MotionDecoder 8-step + modulation (f32 probe med 0.004 / cos 0.99999); Tracker graph (tracks cos 0.999998 / vis+conf 0.99999, official-formula replay bit-exact); MotionMask 16-block Hiera + FPN (f32 dynamic_mask cos 0.99996 after neg-mod pad / FPN-merge / skip-add-order fixes); lift_tracks host bilinear (tracks_3d cos 0.9984, NaN-mask agree 0.9995); CLI --tracking writes .tracks/.visibility/.track_conf/.dynamic_mask/.tracks_3d/.motion; gate matrix 6/6 shipped (f16/q8_0 x cpu/cuda/vulkan; the 2026-11-28 log reads 9/9 incl. the three f32 cells of the tier retired later that day; thresholds = worst bf16-ref floor x 1.4, flat across quants — see cmp_gate_matrix.py); geometry path bit-exact unchanged (tracking on/off 7/7) |
+| Multi-view | ✅ (S=2 gated; decoder alternation is view-count agnostic) |
+
 ## 4. mapanything (facebook/map-anything)
 
 | Official feature | Official evidence | C++ status |
@@ -73,6 +86,7 @@ cpp<->torch two-sided deltas are < 1% for every model; torch values shown):
 | Model | sets | pointmaps_abs_rel | z_depth_abs_rel | ATE RMSE | rot_err_deg | metric_scale_abs_rel |
 |---|---|---|---|---|---|---|
 | **vggt-omega** | **130** | **0.0302** | **0.0208** | **0.0065** | **0.56** | 0.762 |
+| pi4 | 130 | 0.0484 | 0.0369 | 0.0119 | 1.30 | 0.203 |
 | pi3x | 130 | 0.0533 | 0.0369 | 0.0162 | 2.11 | 0.251 |
 | mapanything | 130 | 0.0553 | 0.0469 | 0.0124 | 0.92 | **0.162** |
 | pi3 | 130 | 0.0650 | 0.0485 | 0.0172 | 1.82 | 0.733 |
@@ -116,6 +130,15 @@ Conclusions (answering "which model has the best metrics"):
    concurrently with a full-core build and was contaminated (pi3 CPU f16
    17609 ms vs the true 10249 ms, 42% off); all CPU rows re-measured
    exclusively, GPU f32 rows re-verified.
+9. **CPU quant-tier gate floors fixed at the root (2026-11-28)**: the
+   three CPU FAILs of the 2026-11-27 fleet gate (omega q8_0 depth, pi3 q5_K
+   and pi3x q6_K local_points) were ggml-cpu quantizing the ACTIVATIONS
+   under quantized weights while CUDA/Vulkan run f16/f32 matmuls. The
+   builder's `cpu_dequant_prefixes()` hook stages the encoder's quantized
+   weights as F32 on the CPU backend only; the full matrix (7 archs incl.
+   pi4) is 57/57 PASS with the thresholds unchanged (+ 3/3 for the
+   mapanything q5_K tier added later that day) —
+   `benchmarks/results/gate_matrix.md` (2026-11-28 section).
 
 ## 8. Known unimplemented list (by priority)
 

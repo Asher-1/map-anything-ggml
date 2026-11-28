@@ -2,18 +2,16 @@
 
 sets evaluated: 130 (10 per scene x 13 scenes)
 
-Official reference (reproduction.md, retrained ckpt, 2-100 views average): AUC 79.53 / ATE 0.009985 / Point Abs 0.026265 / Depth Abs 0.020429
-
 | metric | cpp |
 |--------|--------|
-| metric_scale_abs_rel | 0.788386 |
-| pointmaps_abs_rel | 0.071394 |
-| pointmaps_inlier_thres_103 | 0.620495 |
-| z_depth_abs_rel | 0.051085 |
-| z_depth_inlier_thres_103 | 0.532652 |
-| ray_dirs_err_deg | 0.837569 |
-| pose_ate_rmse | 0.022965 |
+| metric_scale_abs_rel | 0.788388 |
+| pointmaps_abs_rel | 0.072853 |
+| pointmaps_inlier_thres_103 | 0.619693 |
+| z_depth_abs_rel | 0.051238 |
+| z_depth_inlier_thres_103 | 0.536174 |
+| ray_dirs_err_deg | 0.832875 |
+| pose_ate_rmse | 0.024033 |
 | pose_auc_5 | 63.076923 |
-| rot_err_deg | 2.192246 |
-| center_err | 4.458269 |
+| rot_err_deg | 2.320343 |
+| center_err | 4.283040 |
 | rot_auc_30 | 88.743590 |

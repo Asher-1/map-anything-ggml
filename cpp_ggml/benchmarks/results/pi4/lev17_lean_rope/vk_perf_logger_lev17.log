@@ -1,0 +1,320 @@
+ggml_vulkan: Found 1 Vulkan devices:
+ggml_vulkan: 0 = NVIDIA GeForce RTX 4090 (NVIDIA) | uma: 0 | fp16: 1 | bf16: 1 | fp4: 0 | warp size: 32 | shared memory: 49152 | int dot: 1 | matrix cores: NV_coopmat2
+[mapggml] backend: Vulkan0
+[mapggml] loaded models/gguf/pi4-f16.gguf: 1559 tensors, dtype=f16, patch=16, dim=1024, depth=18+16
+[mapggml]   arch=pi4 mean={0.485,0.456,0.406} std={0.229,0.224,0.225} dec_dim=0 dec_heads=0
+[mapggml] pi4: S=2 512x512 patches 32x32 dec_tokens=1029 (refiner slots are data-dependent, rebuilt per iteration)
+[mapggml] weights staged: 1559 tensors, buffer 2.00 GB
+[mapggml] pi4: main graph built (5888 nodes)
+[mapggml] pi4: graph A built (3020 nodes)
+----------------
+Vulkan Timings:
+ADD: 846 x 10.833 us = 9164.8 us
+CONCAT: 165 x 8.338 us = 1375.9 us
+CONT: 188 x 8.165 us = 1535.14 us
+CPY: 106 x 5.011 us = 531.2 us
+DIV: 1 x 9.216 us = 9.216 us
+EXP: 1 x 6.144 us = 6.144 us
+FLASH_ATTN_EXT dst(64,12,1,1),  q(64,1,12,1),  k(64,2048,12,1),  v(64,2048,12,1),  m(0,0,0,0): 2 x 9.216 us = 18.432 us (682.667 GFLOPS/s)
+FLASH_ATTN_EXT dst(64,12,1029,2),  q(64,1029,12,2),  k(64,1029,12,2),  v(64,1029,12,2),  m(0,0,0,0): 2 x 75.264 us = 150.528 us (86436 GFLOPS/s)
+FLASH_ATTN_EXT dst(64,16,1029,2),  q(64,1029,16,2),  k(64,1029,16,2),  v(64,1029,16,2),  m(0,0,0,0): 35 x 86.103 us = 3013.63 us (100739 GFLOPS/s)
+FLASH_ATTN_EXT dst(64,16,2058,1),  q(64,2058,16,1),  k(64,2058,16,1),  v(64,2058,16,1),  m(0,0,0,0): 16 x 145.66 us = 2330.56 us (119100 GFLOPS/s)
+GELU_ERF: 55 x 27.688 us = 1522.88 us
+IM2COL: 1 x 7.168 us = 7.168 us
+MUL: 858 x 7.347 us = 6304.19 us
+MULTI_ADD ADD: 4 x 3.072 us = 12.288 us
+MUL_MAT f32 m=1024 n=2048 k=2048: 1 x 65.536 us = 65.536 us (131040 GFLOPS/s)
+MUL_MAT f32 m=1024 n=2058 k=1024: 204 x 57.571 us = 11744.6 us (74929.6 GFLOPS/s)
+MUL_MAT f32 m=1024 n=2058 k=4096: 51 x 186.526 us = 9512.86 us (92542.5 GFLOPS/s)
+MUL_MAT f32 m=2048 n=1024 k=768: 1 x 1600.51 us = 1600.51 us (2011.31 GFLOPS/s)
+MUL_MAT f32 m=3072 n=2058 k=768: 2 x 89.088 us = 178.176 us (108932 GFLOPS/s)
+MUL_MAT f32 m=4096 n=2058 k=1024: 51 x 134.445 us = 6856.7 us (128345 GFLOPS/s)
+MUL_MAT f32 m=512 n=2048 k=512: 6 x 17.92 us = 107.52 us (59860.1 GFLOPS/s)
+MUL_MAT f32 m=512 n=2058 k=768: 1 x 37.888 us = 37.888 us (42689.6 GFLOPS/s)
+MUL_MAT f32 m=768 n=2048 k=1024: 1 x 40.96 us = 40.96 us (78604.8 GFLOPS/s)
+MUL_MAT f32 m=768 n=2048 k=768: 4 x 27.136 us = 108.544 us (88972.1 GFLOPS/s)
+MUL_MAT f32 m=768 n=2058 k=1024: 1 x 35.84 us = 35.84 us (90272.7 GFLOPS/s)
+MUL_MAT f32 m=768 n=2058 k=3072: 2 x 84.496 us = 168.992 us (114908 GFLOPS/s)
+MUL_MAT f32 m=768 n=2058 k=768: 8 x 27.776 us = 222.208 us (87346.5 GFLOPS/s)
+MUL_MAT_VEC f32 m=1 n=1 k=768: 1 x 4.096 us = 4.096 us (0.374756 GFLOPS/s)
+MUL_MAT_VEC f32 m=12 n=2 k=512: 1 x 3.072 us = 3.072 us (7.99219 GFLOPS/s)
+MUL_MAT_VEC f32 m=3072 n=1 k=64: 32 x 4.61 us = 147.52 us (84.6299 GFLOPS/s)
+MUL_MAT_VEC f32 m=3072 n=1 k=768: 2 x 14.848 us = 29.696 us (317.586 GFLOPS/s)
+MUL_MAT_VEC f32 m=512 n=2 k=512: 2 x 4.608 us = 9.216 us (227.333 GFLOPS/s)
+MUL_MAT_VEC f32 m=64 n=1 k=128: 32 x 3.493 us = 111.776 us (4.6722 GFLOPS/s)
+MUL_MAT_VEC f32 m=768 n=1 k=1024: 1 x 7.168 us = 7.168 us (219.321 GFLOPS/s)
+MUL_MAT_VEC f32 m=768 n=1 k=3072: 2 x 13.824 us = 27.648 us (341.278 GFLOPS/s)
+MUL_MAT_VEC f32 m=768 n=1 k=768: 4 x 6.144 us = 24.576 us (191.875 GFLOPS/s)
+NORM: 180 x 14.895 us = 2681.18 us
+POOL_2D: 1 x 196.608 us = 196.608 us
+RELU: 8 x 4.48 us = 35.84 us
+REPEAT: 2 x 6.096 us = 12.192 us
+SILU: 32 x 2.56 us = 81.92 us
+SUB: 121 x 4.51 us = 545.792 us
+Total time: 60580.8 us.
+----------------
+Vulkan Timings:
+ADD: 567 x 5.3 us = 3005.54 us
+CONCAT: 161 x 14.378 us = 2315.01 us
+CONT: 273 x 8.78 us = 2397.02 us
+CPY: 219 x 5.301 us = 1160.99 us
+DIV: 11 x 3.537 us = 38.912 us
+GELU_ERF: 1 x 6.144 us = 6.144 us
+GET_ROWS: 1 x 10.24 us = 10.24 us
+GROUP_NORM: 7 x 470.162 us = 3291.14 us
+IM2COL: 47 x 125.145 us = 5881.86 us
+MUL: 51 x 17.367 us = 885.76 us
+MUL_MAT f16 m=1024 n=1024 k=1026: 1 x 67.584 us = 67.584 us (31821.6 GFLOPS/s)
+MUL_MAT f16 m=1024 n=1024 k=4608: 2 x 56.832 us = 113.664 us (170021 GFLOPS/s)
+MUL_MAT f16 m=1024 n=512 k=1024: 1 x 21.504 us = 21.504 us (49907.8 GFLOPS/s)
+MUL_MAT f16 m=1024 n=512 k=1026: 1 x 66.56 us = 66.56 us (16155.6 GFLOPS/s)
+MUL_MAT f16 m=1024 n=512 k=4608: 2 x 35.328 us = 70.656 us (136756 GFLOPS/s)
+MUL_MAT f16 m=16384 n=128 k=1152: 6 x 36.01 us = 216.064 us (134120 GFLOPS/s)
+MUL_MAT f16 m=16384 n=128 k=2: 2 x 13.312 us = 26.624 us (472.615 GFLOPS/s)
+MUL_MAT f16 m=16384 n=256 k=1152: 2 x 61.44 us = 122.88 us (157218 GFLOPS/s)
+MUL_MAT f16 m=262144 n=32 k=2: 2 x 28.16 us = 56.32 us (893.673 GFLOPS/s)
+MUL_MAT f16 m=262144 n=32 k=288: 6 x 235.349 us = 1412.1 us (20494.9 GFLOPS/s)
+MUL_MAT f16 m=4096 n=256 k=2: 2 x 7.168 us = 14.336 us (438.857 GFLOPS/s)
+MUL_MAT f16 m=4096 n=256 k=2304: 6 x 37.376 us = 224.256 us (129248 GFLOPS/s)
+MUL_MAT f16 m=4096 n=512 k=2304: 2 x 56.832 us = 113.664 us (170002 GFLOPS/s)
+MUL_MAT f16 m=65536 n=128 k=576: 2 x 102.912 us = 205.824 us (93820.8 GFLOPS/s)
+MUL_MAT f16 m=65536 n=64 k=2: 2 x 19.456 us = 38.912 us (646.737 GFLOPS/s)
+MUL_MAT f16 m=65536 n=64 k=576: 6 x 78.336 us = 470.016 us (61627.4 GFLOPS/s)
+MUL_MAT_VEC f16 m=262144 n=1 k=32: 1 x 64.512 us = 64.512 us (256 GFLOPS/s)
+MUL_MAT_VEC f16 m=262144 n=3 k=32: 1 x 65.536 us = 65.536 us (756 GFLOPS/s)
+RELU: 18 x 12.245 us = 220.416 us
+REPEAT: 11 x 2.978 us = 32.768 us
+SCALE: 33 x 2.565 us = 84.672 us
+SQRT: 11 x 2.42 us = 26.624 us
+SUB: 22 x 11.93 us = 262.464 us
+Total time: 22990.6 us.
+[mapggml] pi4: graph B built (388 nodes)
+----------------
+Vulkan Timings:
+ADD: 86 x 16.502 us = 1419.2 us
+CONCAT: 22 x 12.613 us = 277.504 us
+CONT: 4 x 9.216 us = 36.864 us
+CPY: 61 x 16.786 us = 1024 us
+CUSTOM: 8 x 340.992 us = 2727.94 us
+GELU_ERF: 1 x 6.144 us = 6.144 us
+GET_ROWS: 50 x 36.29 us = 1814.53 us
+IM2COL: 2 x 14.848 us = 29.696 us
+MUL: 14 x 14.409 us = 201.728 us
+MUL_MAT f16 m=1024 n=1024 k=1026: 1 x 67.584 us = 67.584 us (31821.6 GFLOPS/s)
+MUL_MAT f16 m=1024 n=512 k=1024: 1 x 21.504 us = 21.504 us (49907.8 GFLOPS/s)
+MUL_MAT f16 m=128 n=28928 k=3456: 4 x 301.072 us = 1204.29 us (84996.1 GFLOPS/s)
+MUL_MAT f16 m=256 n=7827 k=6912: 4 x 567.552 us = 2270.21 us (48801.4 GFLOPS/s)
+MUL_MAT f16 m=512 n=2010 k=13824: 4 x 754.944 us = 3019.78 us (37687.7 GFLOPS/s)
+MUL_MAT f32 m=1 n=262144 k=32: 1 x 123.904 us = 123.904 us (133.289 GFLOPS/s)
+MUL_MAT f32 m=128 n=28928 k=64: 1 x 17.408 us = 17.408 us (27013.6 GFLOPS/s)
+MUL_MAT f32 m=128 n=7827 k=256: 1 x 14.336 us = 14.336 us (35710.7 GFLOPS/s)
+MUL_MAT f32 m=256 n=2010 k=512: 1 x 17.408 us = 17.408 us (30238.7 GFLOPS/s)
+MUL_MAT f32 m=256 n=7827 k=128: 1 x 14.336 us = 14.336 us (35640.8 GFLOPS/s)
+MUL_MAT f32 m=32 n=100043 k=64: 1 x 51.2 us = 51.2 us (7940.91 GFLOPS/s)
+MUL_MAT f32 m=32 n=262144 k=3: 1 x 60.032 us = 60.032 us (698.678 GFLOPS/s)
+MUL_MAT f32 m=512 n=2010 k=1024: 1 x 31.744 us = 31.744 us (66362.4 GFLOPS/s)
+MUL_MAT f32 m=512 n=2010 k=256: 1 x 13.312 us = 13.312 us (39504.2 GFLOPS/s)
+MUL_MAT f32 m=512 n=2010 k=512: 1 x 18.432 us = 18.432 us (57117.5 GFLOPS/s)
+MUL_MAT f32 m=64 n=100043 k=32: 1 x 46.08 us = 46.08 us (8753.76 GFLOPS/s)
+MUL_MAT f32 m=64 n=28928 k=128: 1 x 29.696 us = 29.696 us (15897.9 GFLOPS/s)
+NORM: 10 x 42.7 us = 427.008 us
+SILU: 21 x 14.043 us = 294.912 us
+Total time: 15280.8 us.
+----------------
+Vulkan Timings:
+ADD: 86 x 14.83 us = 1275.42 us
+CONCAT: 22 x 18.711 us = 411.648 us
+CONT: 4 x 8.96 us = 35.84 us
+CPY: 61 x 8.211 us = 500.928 us
+CUSTOM: 8 x 290.176 us = 2321.41 us
+GELU_ERF: 1 x 6.144 us = 6.144 us
+GET_ROWS: 50 x 34.708 us = 1735.42 us
+IM2COL: 2 x 14.848 us = 29.696 us
+MUL: 14 x 14.701 us = 205.824 us
+MUL_MAT f16 m=1024 n=1024 k=1026: 1 x 67.584 us = 67.584 us (31821.6 GFLOPS/s)
+MUL_MAT f16 m=1024 n=512 k=1024: 1 x 21.504 us = 21.504 us (49907.8 GFLOPS/s)
+MUL_MAT f16 m=128 n=28928 k=3456: 4 x 254.232 us = 1016.93 us (100656 GFLOPS/s)
+MUL_MAT f16 m=256 n=7827 k=6912: 4 x 469.76 us = 1879.04 us (58960.6 GFLOPS/s)
+MUL_MAT f16 m=512 n=2010 k=13824: 4 x 468.736 us = 1874.94 us (60699.6 GFLOPS/s)
+MUL_MAT f32 m=1 n=262144 k=32: 1 x 124.928 us = 124.928 us (132.197 GFLOPS/s)
+MUL_MAT f32 m=128 n=28928 k=64: 1 x 18.432 us = 18.432 us (25512.9 GFLOPS/s)
+MUL_MAT f32 m=128 n=7827 k=256: 1 x 14.336 us = 14.336 us (35710.7 GFLOPS/s)
+MUL_MAT f32 m=256 n=2010 k=512: 1 x 17.408 us = 17.408 us (30238.7 GFLOPS/s)
+MUL_MAT f32 m=256 n=7827 k=128: 1 x 13.312 us = 13.312 us (38382.4 GFLOPS/s)
+MUL_MAT f32 m=32 n=100043 k=64: 1 x 53.184 us = 53.184 us (7644.68 GFLOPS/s)
+MUL_MAT f32 m=32 n=262144 k=3: 1 x 57.344 us = 57.344 us (731.429 GFLOPS/s)
+MUL_MAT f32 m=512 n=2010 k=1024: 1 x 31.744 us = 31.744 us (66362.4 GFLOPS/s)
+MUL_MAT f32 m=512 n=2010 k=256: 1 x 14.336 us = 14.336 us (36682.5 GFLOPS/s)
+MUL_MAT f32 m=512 n=2010 k=512: 1 x 18.432 us = 18.432 us (57117.5 GFLOPS/s)
+MUL_MAT f32 m=64 n=100043 k=32: 1 x 44.032 us = 44.032 us (9160.91 GFLOPS/s)
+MUL_MAT f32 m=64 n=28928 k=128: 1 x 29.696 us = 29.696 us (15897.9 GFLOPS/s)
+NORM: 10 x 42.579 us = 425.792 us
+SILU: 21 x 14.336 us = 301.056 us
+Total time: 12546.4 us.
+----------------
+Vulkan Timings:
+ADD: 86 x 14.934 us = 1284.35 us
+CONCAT: 22 x 12.52 us = 275.456 us
+CONT: 4 x 9.216 us = 36.864 us
+CPY: 61 x 8.242 us = 502.784 us
+CUSTOM: 8 x 290.304 us = 2322.43 us
+GELU_ERF: 1 x 5.12 us = 5.12 us
+GET_ROWS: 50 x 34.365 us = 1718.27 us
+IM2COL: 2 x 18.432 us = 36.864 us
+MUL: 14 x 14.555 us = 203.776 us
+MUL_MAT f16 m=1024 n=1024 k=1026: 1 x 67.584 us = 67.584 us (31821.6 GFLOPS/s)
+MUL_MAT f16 m=1024 n=512 k=1024: 1 x 22.528 us = 22.528 us (47639.3 GFLOPS/s)
+MUL_MAT f16 m=128 n=28928 k=3456: 4 x 251.976 us = 1007.9 us (101557 GFLOPS/s)
+MUL_MAT f16 m=256 n=7827 k=6912: 4 x 468.736 us = 1874.94 us (59089.4 GFLOPS/s)
+MUL_MAT f16 m=512 n=2010 k=13824: 4 x 468.296 us = 1873.18 us (60756.6 GFLOPS/s)
+MUL_MAT f32 m=1 n=262144 k=32: 1 x 125.952 us = 125.952 us (131.122 GFLOPS/s)
+MUL_MAT f32 m=128 n=28928 k=64: 1 x 18.432 us = 18.432 us (25512.9 GFLOPS/s)
+MUL_MAT f32 m=128 n=7827 k=256: 1 x 14.528 us = 14.528 us (35238.7 GFLOPS/s)
+MUL_MAT f32 m=256 n=2010 k=512: 1 x 17.408 us = 17.408 us (30238.7 GFLOPS/s)
+MUL_MAT f32 m=256 n=7827 k=128: 1 x 13.312 us = 13.312 us (38382.4 GFLOPS/s)
+MUL_MAT f32 m=32 n=100043 k=64: 1 x 53.248 us = 53.248 us (7635.49 GFLOPS/s)
+MUL_MAT f32 m=32 n=262144 k=3: 1 x 58.112 us = 58.112 us (721.762 GFLOPS/s)
+MUL_MAT f32 m=512 n=2010 k=1024: 1 x 31.744 us = 31.744 us (66362.4 GFLOPS/s)
+MUL_MAT f32 m=512 n=2010 k=256: 1 x 13.312 us = 13.312 us (39504.2 GFLOPS/s)
+MUL_MAT f32 m=512 n=2010 k=512: 1 x 18.432 us = 18.432 us (57117.5 GFLOPS/s)
+MUL_MAT f32 m=64 n=100043 k=32: 1 x 44.032 us = 44.032 us (9160.91 GFLOPS/s)
+MUL_MAT f32 m=64 n=28928 k=128: 1 x 29.696 us = 29.696 us (15897.9 GFLOPS/s)
+NORM: 10 x 42.393 us = 423.936 us
+SILU: 21 x 14.189 us = 297.984 us
+Total time: 12392.2 us.
+----------------
+Vulkan Timings:
+ADD: 567 x 5.176 us = 2934.98 us
+CONCAT: 161 x 14.403 us = 2319.01 us
+CONT: 273 x 6.838 us = 1866.94 us
+CPY: 219 x 5.367 us = 1175.52 us
+DIV: 11 x 2.513 us = 27.648 us
+GELU_ERF: 1 x 6.144 us = 6.144 us
+GET_ROWS: 1 x 10.24 us = 10.24 us
+GROUP_NORM: 7 x 436.809 us = 3057.66 us
+IM2COL: 47 x 125.262 us = 5887.36 us
+MUL: 51 x 17.381 us = 886.464 us
+MUL_MAT f16 m=1024 n=1024 k=1026: 1 x 67.584 us = 67.584 us (31821.6 GFLOPS/s)
+MUL_MAT f16 m=1024 n=1024 k=4608: 2 x 56.32 us = 112.64 us (171567 GFLOPS/s)
+MUL_MAT f16 m=1024 n=512 k=1024: 1 x 21.504 us = 21.504 us (49907.8 GFLOPS/s)
+MUL_MAT f16 m=1024 n=512 k=1026: 1 x 67.584 us = 67.584 us (15910.8 GFLOPS/s)
+MUL_MAT f16 m=1024 n=512 k=4608: 2 x 34.816 us = 69.632 us (138767 GFLOPS/s)
+MUL_MAT f16 m=16384 n=128 k=1152: 6 x 35.669 us = 214.016 us (135403 GFLOPS/s)
+MUL_MAT f16 m=16384 n=128 k=2: 2 x 13.312 us = 26.624 us (472.615 GFLOPS/s)
+MUL_MAT f16 m=16384 n=256 k=1152: 2 x 61.44 us = 122.88 us (157218 GFLOPS/s)
+MUL_MAT f16 m=262144 n=32 k=2: 2 x 28.672 us = 57.344 us (877.714 GFLOPS/s)
+MUL_MAT f16 m=262144 n=32 k=288: 6 x 238.186 us = 1429.12 us (20250.7 GFLOPS/s)
+MUL_MAT f16 m=4096 n=256 k=2: 2 x 7.168 us = 14.336 us (438.857 GFLOPS/s)
+MUL_MAT f16 m=4096 n=256 k=2304: 6 x 37.888 us = 227.328 us (127502 GFLOPS/s)
+MUL_MAT f16 m=4096 n=512 k=2304: 2 x 56.832 us = 113.664 us (170002 GFLOPS/s)
+MUL_MAT f16 m=65536 n=128 k=576: 2 x 101.888 us = 203.776 us (94763.7 GFLOPS/s)
+MUL_MAT f16 m=65536 n=64 k=2: 2 x 19.456 us = 38.912 us (646.737 GFLOPS/s)
+MUL_MAT f16 m=65536 n=64 k=576: 6 x 77.141 us = 462.848 us (62581.8 GFLOPS/s)
+MUL_MAT_VEC f16 m=262144 n=1 k=32: 1 x 64.512 us = 64.512 us (256 GFLOPS/s)
+MUL_MAT_VEC f16 m=262144 n=3 k=32: 1 x 65.536 us = 65.536 us (756 GFLOPS/s)
+RELU: 18 x 12.17 us = 219.072 us
+REPEAT: 11 x 2.699 us = 29.696 us
+SCALE: 33 x 2.451 us = 80.896 us
+SQRT: 11 x 2.42 us = 26.624 us
+SUB: 22 x 11.822 us = 260.096 us
+Total time: 22168.2 us.
+----------------
+Vulkan Timings:
+ADD: 86 x 16.776 us = 1442.82 us
+CONCAT: 22 x 14.196 us = 312.32 us
+CONT: 4 x 8.96 us = 35.84 us
+CPY: 61 x 8.288 us = 505.6 us
+CUSTOM: 8 x 291.456 us = 2331.65 us
+GELU_ERF: 1 x 5.12 us = 5.12 us
+GET_ROWS: 50 x 33.632 us = 1681.6 us
+IM2COL: 2 x 14.848 us = 29.696 us
+MUL: 14 x 14.701 us = 205.824 us
+MUL_MAT f16 m=1024 n=1024 k=1026: 1 x 73.728 us = 73.728 us (29169.8 GFLOPS/s)
+MUL_MAT f16 m=1024 n=512 k=1024: 1 x 22.528 us = 22.528 us (47639.3 GFLOPS/s)
+MUL_MAT f16 m=128 n=28928 k=3456: 4 x 268.032 us = 1072.13 us (95473.5 GFLOPS/s)
+MUL_MAT f16 m=256 n=7827 k=6912: 4 x 474.064 us = 1896.26 us (58425.3 GFLOPS/s)
+MUL_MAT f16 m=512 n=2010 k=13824: 4 x 470.016 us = 1880.06 us (60534.3 GFLOPS/s)
+MUL_MAT f32 m=1 n=262144 k=32: 1 x 124.928 us = 124.928 us (132.197 GFLOPS/s)
+MUL_MAT f32 m=128 n=28928 k=64: 1 x 18.432 us = 18.432 us (25512.9 GFLOPS/s)
+MUL_MAT f32 m=128 n=7827 k=256: 1 x 14.336 us = 14.336 us (35710.7 GFLOPS/s)
+MUL_MAT f32 m=256 n=2010 k=512: 1 x 17.408 us = 17.408 us (30238.7 GFLOPS/s)
+MUL_MAT f32 m=256 n=7827 k=128: 1 x 13.312 us = 13.312 us (38382.4 GFLOPS/s)
+MUL_MAT f32 m=32 n=100043 k=64: 1 x 51.2 us = 51.2 us (7940.91 GFLOPS/s)
+MUL_MAT f32 m=32 n=262144 k=3: 1 x 58.208 us = 58.208 us (720.572 GFLOPS/s)
+MUL_MAT f32 m=512 n=2010 k=1024: 1 x 31.744 us = 31.744 us (66362.4 GFLOPS/s)
+MUL_MAT f32 m=512 n=2010 k=256: 1 x 14.336 us = 14.336 us (36682.5 GFLOPS/s)
+MUL_MAT f32 m=512 n=2010 k=512: 1 x 17.408 us = 17.408 us (60477.4 GFLOPS/s)
+MUL_MAT f32 m=64 n=100043 k=32: 1 x 43.008 us = 43.008 us (9379.03 GFLOPS/s)
+MUL_MAT f32 m=64 n=28928 k=128: 1 x 29.696 us = 29.696 us (15897.9 GFLOPS/s)
+NORM: 10 x 42.39 us = 423.904 us
+SILU: 21 x 14.252 us = 299.296 us
+Total time: 12652.4 us.
+----------------
+Vulkan Timings:
+ADD: 86 x 14.548 us = 1251.14 us
+CONCAT: 22 x 12.532 us = 275.712 us
+CONT: 4 x 8.704 us = 34.816 us
+CPY: 61 x 8.463 us = 516.256 us
+CUSTOM: 8 x 290.584 us = 2324.67 us
+GELU_ERF: 1 x 6.144 us = 6.144 us
+GET_ROWS: 50 x 33.09 us = 1654.53 us
+IM2COL: 2 x 14.848 us = 29.696 us
+MUL: 14 x 14.774 us = 206.848 us
+MUL_MAT f16 m=1024 n=1024 k=1026: 1 x 67.584 us = 67.584 us (31821.6 GFLOPS/s)
+MUL_MAT f16 m=1024 n=512 k=1024: 1 x 21.504 us = 21.504 us (49907.8 GFLOPS/s)
+MUL_MAT f16 m=128 n=28928 k=3456: 4 x 267.264 us = 1069.06 us (95747.8 GFLOPS/s)
+MUL_MAT f16 m=256 n=7827 k=6912: 4 x 471.296 us = 1885.18 us (58768.4 GFLOPS/s)
+MUL_MAT f16 m=512 n=2010 k=13824: 4 x 468.48 us = 1873.92 us (60732.8 GFLOPS/s)
+MUL_MAT f32 m=1 n=262144 k=32: 1 x 124.928 us = 124.928 us (132.197 GFLOPS/s)
+MUL_MAT f32 m=128 n=28928 k=64: 1 x 18.432 us = 18.432 us (25512.9 GFLOPS/s)
+MUL_MAT f32 m=128 n=7827 k=256: 1 x 15.36 us = 15.36 us (33330 GFLOPS/s)
+MUL_MAT f32 m=256 n=2010 k=512: 1 x 17.408 us = 17.408 us (30238.7 GFLOPS/s)
+MUL_MAT f32 m=256 n=7827 k=128: 1 x 14.336 us = 14.336 us (35640.8 GFLOPS/s)
+MUL_MAT f32 m=32 n=100043 k=64: 1 x 52.224 us = 52.224 us (7785.21 GFLOPS/s)
+MUL_MAT f32 m=32 n=262144 k=3: 1 x 59.392 us = 59.392 us (706.207 GFLOPS/s)
+MUL_MAT f32 m=512 n=2010 k=1024: 1 x 30.72 us = 30.72 us (68574.5 GFLOPS/s)
+MUL_MAT f32 m=512 n=2010 k=256: 1 x 13.312 us = 13.312 us (39504.2 GFLOPS/s)
+MUL_MAT f32 m=512 n=2010 k=512: 1 x 17.408 us = 17.408 us (60477.4 GFLOPS/s)
+MUL_MAT f32 m=64 n=100043 k=32: 1 x 44.032 us = 44.032 us (9160.91 GFLOPS/s)
+MUL_MAT f32 m=64 n=28928 k=128: 1 x 29.696 us = 29.696 us (15897.9 GFLOPS/s)
+NORM: 10 x 42.582 us = 425.824 us
+SILU: 21 x 14.384 us = 302.08 us
+Total time: 12382.2 us.
+----------------
+Vulkan Timings:
+ADD: 86 x 14.999 us = 1289.95 us
+CONCAT: 22 x 12.8 us = 281.6 us
+CONT: 4 x 8.704 us = 34.816 us
+CPY: 61 x 8.339 us = 508.736 us
+CUSTOM: 8 x 350.208 us = 2801.66 us
+GELU_ERF: 1 x 6.144 us = 6.144 us
+GET_ROWS: 50 x 33.157 us = 1657.86 us
+IM2COL: 2 x 14.848 us = 29.696 us
+MUL: 14 x 14.482 us = 202.752 us
+MUL_MAT f16 m=1024 n=1024 k=1026: 1 x 67.584 us = 67.584 us (31821.6 GFLOPS/s)
+MUL_MAT f16 m=1024 n=512 k=1024: 1 x 21.504 us = 21.504 us (49907.8 GFLOPS/s)
+MUL_MAT f16 m=128 n=28928 k=3456: 4 x 267.096 us = 1068.38 us (95808 GFLOPS/s)
+MUL_MAT f16 m=256 n=7827 k=6912: 4 x 471.84 us = 1887.36 us (58700.6 GFLOPS/s)
+MUL_MAT f16 m=512 n=2010 k=13824: 4 x 468.224 us = 1872.9 us (60766 GFLOPS/s)
+MUL_MAT f32 m=1 n=262144 k=32: 1 x 125.952 us = 125.952 us (131.122 GFLOPS/s)
+MUL_MAT f32 m=128 n=28928 k=64: 1 x 18.432 us = 18.432 us (25512.9 GFLOPS/s)
+MUL_MAT f32 m=128 n=7827 k=256: 1 x 15.36 us = 15.36 us (33330 GFLOPS/s)
+MUL_MAT f32 m=256 n=2010 k=512: 1 x 17.408 us = 17.408 us (30238.7 GFLOPS/s)
+MUL_MAT f32 m=256 n=7827 k=128: 1 x 13.312 us = 13.312 us (38382.4 GFLOPS/s)
+MUL_MAT f32 m=32 n=100043 k=64: 1 x 52.224 us = 52.224 us (7785.21 GFLOPS/s)
+MUL_MAT f32 m=32 n=262144 k=3: 1 x 57.088 us = 57.088 us (734.709 GFLOPS/s)
+MUL_MAT f32 m=512 n=2010 k=1024: 1 x 30.72 us = 30.72 us (68574.5 GFLOPS/s)
+MUL_MAT f32 m=512 n=2010 k=256: 1 x 13.312 us = 13.312 us (39504.2 GFLOPS/s)
+MUL_MAT f32 m=512 n=2010 k=512: 1 x 17.408 us = 17.408 us (60477.4 GFLOPS/s)
+MUL_MAT f32 m=64 n=100043 k=32: 1 x 44.032 us = 44.032 us (9160.91 GFLOPS/s)
+MUL_MAT f32 m=64 n=28928 k=128: 1 x 29.696 us = 29.696 us (15897.9 GFLOPS/s)
+NORM: 10 x 42.496 us = 424.96 us
+SILU: 21 x 14.238 us = 299.008 us
+Total time: 12889.9 us.
+[mapggml] wrote /tmp/s7/t/n.pose.bin (32 floats)
+[mapggml] wrote /tmp/s7/t/n.pose_raw.bin (24 floats)
+[mapggml] wrote /tmp/s7/t/n.local_points.bin (1572864 floats)
+[mapggml] wrote /tmp/s7/t/n.depth.bin (524288 floats)
+[mapggml] wrote /tmp/s7/t/n.conf.bin (524288 floats)
+[mapggml] wrote /tmp/s7/t/n.points.bin (1572864 floats)
+[mapggml] wrote /tmp/s7/t/n.scale.bin (1 floats)

@@ -1,0 +1,13 @@
+# lev23 (11-27), build 15:26, baseline protocol = md5run.sh (warmup 3 / repeats 10)
+# new = lev23 on (default), ctl = MAPGGML_NO_AUGCPY=1 (same binary); all == md5_baseline_default.txt
+cuda   f16  new 8a70c7395c98278da7eea3d00cf4db20   ctl 8a70c7395c98278da7eea3d00cf4db20
+cuda   f32  new 1cb25e791165812b74b40287ee7bea44   ctl 1cb25e791165812b74b40287ee7bea44
+cuda   q8_0 new 80c35dbd3b8eaae922228c9cd5f75256   ctl 80c35dbd3b8eaae922228c9cd5f75256
+cuda   f16 --tracking (geometry digest of the 7 files) new = ctl = 8a70c739  (md5all.sh, 13 tracking files: e13127e3615d4194e6b3837ac4051e2e)
+cuda   f16 --f16-act   new 9e6055f9d33842c1f358a4b1dae9eadf   ctl 9e6055f9d33842c1f358a4b1dae9eadf
+vulkan f16/f32/q8_0   88c1fae7 / 459551e9 / 30b2b480   (augcpy is a no-op there)
+vulkan --f16-act f16/f32/q8_0  7e5731b0 / d47d7135 / 33055e3f
+cpu    f16 1a97a93feda3989ecc7d78c76741bf6a
+# protocol caveat: md5all.sh (warmup 1 / repeats 2) gives OTHER digests for BOTH arms
+# (cuda f16 293f2f71..., identical new vs ctl): graph B capacity follows the iteration
+# history and a different capacity lets cuBLAS pick another kernel.

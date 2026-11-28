@@ -2,7 +2,7 @@
 """Dump the official VGGT-1B predictions for frames.bin (torch (S,3,H,W)
 f32 in [0,1]) — the parity reference for the vggt builder.
 
-Usage (PYTHONPATH=/tmp/torch_cuda_lib:/tmp/vggt-src:<repo>):
+Usage (PYTHONPATH=<repo>; python = a CUDA-torch env, e.g. ~/anaconda3/envs/python3.13/bin/python):
   python3 scripts/dump_torch_vggt.py <frames.bin> <H> <W> <S> <out_prefix>
 Writes <out_prefix>.pose.bin / .depth.bin / .depth_conf.bin /
 .points.bin / .points_conf.bin (+ .torch_meta.json), all f32.

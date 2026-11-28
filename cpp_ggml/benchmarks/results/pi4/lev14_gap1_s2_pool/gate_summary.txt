@@ -1,0 +1,9 @@
+gate_kart :: MATRIX: 9/9 PASS, 0 FAIL :: cells=9 PASS=9 FAIL=0 CLI_FAILED=0 :: byte-identical to S1 log: yes
+gate_kart_f16act :: MATRIX: 6/6 PASS, 0 FAIL :: cells=6 PASS=6 FAIL=0 CLI_FAILED=0 :: byte-identical to S1 log: yes
+gate_teaser :: MATRIX: 9/9 PASS, 0 FAIL :: cells=9 PASS=9 FAIL=0 CLI_FAILED=0 :: byte-identical to S1 log: yes
+gate_teaser_f16act :: MATRIX: 6/6 PASS, 0 FAIL :: cells=6 PASS=6 FAIL=0 CLI_FAILED=0 :: byte-identical to S1 log: yes
+gate_fleet_vulkan :: MATRIX: 18/18 PASS, 0 FAIL :: cells=18 PASS=18 FAIL=0 CLI_FAILED=0 :: byte-identical to S1 log: n/a (S1 split: 16 + 2 cells; per-cell identical 18/18)
+probe ON vs OFF md5: identical (52 .bin)
+shadow: 24 IDENTICAL, 0 MISMATCH
+adversarial: 29 level comparisons PASS, 0 FAIL, 12 cases :: refiner_pool_vk_probe: ALL PASS
+patch stack: RESULT: PASS

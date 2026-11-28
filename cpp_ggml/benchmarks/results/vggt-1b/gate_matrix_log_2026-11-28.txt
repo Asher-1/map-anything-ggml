@@ -1,0 +1,42 @@
+== vggt f16 build-cpu ==
+  pose_enc         max 0.00003  med_rel 0.00001  (gate med < 0.005)
+  depth            max 0.00374  med_rel 0.00027  (gate med < 0.012)
+  depth_conf       max 0.00223  med_rel 0.00000  (gate med < 0.03)
+  points           max 0.03381  med_rel 0.00012  (gate med < 0.03)
+  points_conf      max 0.00320  med_rel 0.00020  (gate med < 0.1)
+  GATE: PASS  [vggt f16]
+== vggt f16 build-cuda ==
+  pose_enc         max 0.00119  med_rel 0.00026  (gate med < 0.005)
+  depth            max 0.02687  med_rel 0.00207  (gate med < 0.012)
+  depth_conf       max 0.00962  med_rel 0.00000  (gate med < 0.03)
+  points           max 0.23347  med_rel 0.00049  (gate med < 0.03)
+  points_conf      max 0.02037  med_rel 0.00062  (gate med < 0.1)
+  GATE: PASS  [vggt f16]
+== vggt f16 build-vulkan ==
+  pose_enc         max 0.00026  med_rel 0.00003  (gate med < 0.005)
+  depth            max 0.07839  med_rel 0.00791  (gate med < 0.012)
+  depth_conf       max 0.07224  med_rel 0.00000  (gate med < 0.03)
+  points           max 0.37679  med_rel 0.00207  (gate med < 0.03)
+  points_conf      max 0.11023  med_rel 0.00681  (gate med < 0.1)
+  GATE: PASS  [vggt f16]
+== vggt q8_0 build-cpu ==
+  pose_enc         max 0.00360  med_rel 0.00083  (gate med < 0.015)
+  depth            max 0.12077  med_rel 0.01852  (gate med < 0.022)
+  depth_conf       max 0.11558  med_rel 0.00000  (gate med < 0.09)
+  points           max 0.62059  med_rel 0.00500  (gate med < 0.09)
+  points_conf      max 0.13109  med_rel 0.00968  (gate med < 0.3)
+  GATE: PASS  [vggt q8_0]
+== vggt q8_0 build-cuda ==
+  pose_enc         max 0.00145  med_rel 0.00026  (gate med < 0.015)
+  depth            max 0.13554  med_rel 0.01561  (gate med < 0.022)
+  depth_conf       max 0.10025  med_rel 0.00000  (gate med < 0.09)
+  points           max 0.67014  med_rel 0.00419  (gate med < 0.09)
+  points_conf      max 0.15430  med_rel 0.00733  (gate med < 0.3)
+  GATE: PASS  [vggt q8_0]
+== vggt q8_0 build-vulkan ==
+  pose_enc         max 0.00220  med_rel 0.00047  (gate med < 0.015)
+  depth            max 0.11297  med_rel 0.01458  (gate med < 0.022)
+  depth_conf       max 0.08889  med_rel 0.00000  (gate med < 0.09)
+  points           max 0.60844  med_rel 0.00384  (gate med < 0.09)
+  points_conf      max 0.09238  med_rel 0.00662  (gate med < 0.3)
+  GATE: PASS  [vggt q8_0]

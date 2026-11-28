@@ -1,0 +1,8 @@
+== CUDA geo: ctrl 385.1 [368.96, 385.38, 385.08] | new 381.8 [379.18, 381.76, 382.05] | delta -0.9%
+   refiner_upload         ctrl   21.30  new   19.09  (-2.21)
+   refiner_host_idx       ctrl   47.90  new   58.64  (+10.74)
+   stage3_refiner         ctrl  116.97  new  122.27  (+5.30)
+== CUDA trk: ctrl 861.5 [861.54] | new 861.7 [861.66] | delta +0.0%
+   refiner_upload         ctrl   21.84  new   19.68  (-2.16)
+   refiner_host_idx       ctrl   58.39  new   52.63  (-5.76)
+   stage3_refiner         ctrl  122.75  new  120.76  (-1.99)

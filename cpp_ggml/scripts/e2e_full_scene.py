@@ -26,7 +26,7 @@ BOTH runtimes use the identical chunking/alignment code, so the fused-cloud
 comparison is unaffected by drift (both drift the same).
 
 Usage:
-  PYTHONPATH=/tmp/torch_cuda_lib:. python3 scripts/e2e_full_scene.py \
+  PYTHONPATH=. python3 scripts/e2e_full_scene.py \
       --scene-dir ../data/map-anything-benchmarking/eth3d/courtyard \
       --out-dir benchmarks/results/vggt-omega/e2e_courtyard_full \
       --gguf models/gguf/vggt-omega-1b-512-f16.gguf \

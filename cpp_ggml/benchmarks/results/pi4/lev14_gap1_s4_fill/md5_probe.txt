@@ -1,0 +1,7 @@
+SAME teaser_on.conf.bin 2727936 42fe1f1eb2f8
+SAME teaser_on.depth.bin 2727936 f6a2a8410171
+SAME teaser_on.local_points.bin 8183808 b9c1b58d583d
+SAME teaser_on.points.bin 8183808 74f81b89f93b
+SAME teaser_on.pose.bin 128 a443d234a609
+SAME teaser_on.pose_raw.bin 96 8b64c32d144e
+SAME teaser_on.scale.bin 4 fa1d41daebe3

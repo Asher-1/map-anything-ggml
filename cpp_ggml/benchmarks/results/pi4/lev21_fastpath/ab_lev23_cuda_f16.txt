@@ -1,0 +1,7 @@
+backend=cuda tier=f16 rounds=6 (desktop load present, interleaved)
+graph B nodes: ctl=372  new=360
+inference_total      ctl=  149.53  new=  146.69 ( -2.84, -1.9%)
+stage1_backbone      ctl=   42.56  new=   42.77 ( +0.21, +0.5%)
+stage2_point_head    ctl=   35.78  new=   35.96 ( +0.18, +0.5%)
+stage3_refiner       ctl=   64.61  new=   61.94 ( -2.67, -4.1%)
+refiner_host_idx     ctl=    4.15  new=    4.11 ( -0.04, -1.1%)

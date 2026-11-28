@@ -37,6 +37,9 @@ CKPTS = [
      "naver/DUSt3R_ViTLarge_BaseDecoder_512_dpt", "model.safetensors"),
     ("dust3r/config.json",
      "naver/DUSt3R_ViTLarge_BaseDecoder_512_dpt", "config.json"),
+    # pi4 (yyfz233; pi^4 4D geometry+motion, ~0.5B). The torch side needs
+    # CUDA + FlexGEMM (pinned b2fadb29) for the sparse refiner.
+    ("pi4/model.safetensors",           "yyfz233/Pi4",         "model.safetensors"),
 ]
 
 

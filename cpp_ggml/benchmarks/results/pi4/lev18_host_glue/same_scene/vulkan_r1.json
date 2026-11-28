@@ -1,0 +1,100 @@
+{
+  "cli": "build-vulkan/bin/vggt-cli",
+  "model": "pi4",
+  "H": 512,
+  "W": 512,
+  "S": 2,
+  "repeats": 10,
+  "warmup": 3,
+  "tracking": false,
+  "f16_act": false,
+  "entries": {
+    "f16": {
+      "backend": "Vulkan0",
+      "inference_ms": {
+        "p50": 179.74,
+        "p95": 186.33,
+        "mean": 181.09
+      },
+      "stage_ms": {
+        "stage1_backbone": 50.84,
+        "stage2_aggregator": 0.0,
+        "stage3_heads": 0.0
+      },
+      "iterations_ms": [
+        186.33,
+        180.42,
+        180.18,
+        178.31,
+        179.74,
+        179.63,
+        179.39,
+        184.89,
+        178.77,
+        183.28
+      ],
+      "samples": [
+        {
+          "backend": "Vulkan0",
+          "S": 2,
+          "H": 512,
+          "W": 512,
+          "image_size": 512,
+          "resize_mode": "balanced",
+          "timing_ms": {
+            "load_model": 1006.69,
+            "preprocess": 4.2,
+            "build_graphs": 734.6,
+            "glue_a_get": 2.03,
+            "glue_a_set": 0.0,
+            "glue_main_get": 0.32,
+            "glue_math": 2.01,
+            "glue_pts": 0.66,
+            "glue_split": 2.08,
+            "inference_total": 183.28,
+            "refiner_build_b": 5.05,
+            "refiner_fill_conv0": 0.0,
+            "refiner_fill_convp": 0.0,
+            "refiner_fill_feat": 0.0,
+            "refiner_fill_pool": 0.0,
+            "refiner_fill_up": 0.0,
+            "refiner_get": 1.36,
+            "refiner_host_idx": 4.62,
+            "refiner_idx_bins": 2.72,
+            "refiner_idx_fill": 0.63,
+            "refiner_idx_lvl0": 0.0,
+            "refiner_idx_pool": 1.26,
+            "refiner_idx_slots": 3.99,
+            "refiner_upload": 0.0,
+            "refiner_upload_cond": 0.0,
+            "refiner_vk_fill": 0.63,
+            "refiner_vk_idx_iters": 6.0,
+            "stage1_backbone": 50.37,
+            "stage2_point_head": 41.42,
+            "stage3_refiner": 75.67,
+            "write_outputs": 9.88,
+            "end_to_end": 4157.83,
+            "warmup": 3.0,
+            "repeats": 10.0,
+            "inference_p50": 179.74,
+            "inference_p95": 186.33,
+            "inference_mean": 181.09,
+            "stage1_p50": 50.84,
+            "iterations_ms": [
+              186.33,
+              180.42,
+              180.18,
+              178.31,
+              179.74,
+              179.63,
+              179.39,
+              184.89,
+              178.77,
+              183.28
+            ]
+          }
+        }
+      ]
+    }
+  }
+}

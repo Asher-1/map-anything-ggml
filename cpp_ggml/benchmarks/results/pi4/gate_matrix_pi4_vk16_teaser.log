@@ -1,0 +1,65 @@
+== pi4 f16 build-cpu (teaser) ==
+  pose16           max 0.13736  med_rel 0.02196  (gate med < 0.053)
+  local_points     max 3.96088  med_rel 0.01119  (gate med < 0.047)
+  conf             max 0.00528  med_rel 0.00111  (gate med < 0.009)
+  points           max 3.98777  med_rel 0.18467  (gate med < 0.49)
+  scale            torch 17.608130  cpp 17.489929  rel 0.00671
+  GATE: PASS  [pi4 f16]
+== pi4 f16 build-cuda (teaser) ==
+  pose16           max 0.11578  med_rel 0.01919  (gate med < 0.053)
+  local_points     max 3.85826  med_rel 0.00952  (gate med < 0.047)
+  conf             max 0.00570  med_rel 0.00120  (gate med < 0.009)
+  points           max 3.90282  med_rel 0.18203  (gate med < 0.49)
+  scale            torch 17.608130  cpp 17.543909  rel 0.00365
+  GATE: PASS  [pi4 f16]
+== pi4 f16 build-vulkan (teaser) ==
+  pose16           max 0.03031  med_rel 0.00549  (gate med < 0.053)
+  local_points     max 3.48952  med_rel 0.01046  (gate med < 0.047)
+  conf             max 0.00562  med_rel 0.00114  (gate med < 0.009)
+  points           max 3.56266  med_rel 0.19207  (gate med < 0.49)
+  scale            torch 17.608130  cpp 17.753113  rel 0.00823
+  GATE: PASS  [pi4 f16]
+== pi4 f32 build-cpu (teaser) ==
+  pose16           max 0.13706  med_rel 0.02179  (gate med < 0.053)
+  local_points     max 3.89172  med_rel 0.01149  (gate med < 0.047)
+  conf             max 0.00528  med_rel 0.00114  (gate med < 0.009)
+  points           max 3.81978  med_rel 0.19151  (gate med < 0.49)
+  scale            torch 17.608130  cpp 17.488081  rel 0.00682
+  GATE: PASS  [pi4 f32]
+== pi4 f32 build-cuda (teaser) ==
+  pose16           max 0.11578  med_rel 0.01902  (gate med < 0.053)
+  local_points     max 3.71072  med_rel 0.00935  (gate med < 0.047)
+  conf             max 0.00565  med_rel 0.00120  (gate med < 0.009)
+  points           max 3.72528  med_rel 0.17625  (gate med < 0.49)
+  scale            torch 17.608130  cpp 17.542437  rel 0.00373
+  GATE: PASS  [pi4 f32]
+== pi4 f32 build-vulkan (teaser) ==
+  pose16           max 0.04530  med_rel 0.00400  (gate med < 0.053)
+  local_points     max 4.17669  med_rel 0.00969  (gate med < 0.047)
+  conf             max 0.00554  med_rel 0.00118  (gate med < 0.009)
+  points           max 4.33526  med_rel 0.18532  (gate med < 0.49)
+  scale            torch 17.608130  cpp 17.715998  rel 0.00613
+  GATE: PASS  [pi4 f32]
+== pi4 q8_0 build-cpu (teaser) ==
+  pose16           max 0.15586  med_rel 0.02523  (gate med < 0.053)
+  local_points     max 3.88170  med_rel 0.02471  (gate med < 0.047)
+  conf             max 0.00963  med_rel 0.00193  (gate med < 0.009)
+  points           max 3.90723  med_rel 0.30678  (gate med < 0.49)
+  scale            torch 17.608130  cpp 17.472494  rel 0.00770
+  GATE: PASS  [pi4 q8_0]
+== pi4 q8_0 build-cuda (teaser) ==
+  pose16           max 0.22947  med_rel 0.03759  (gate med < 0.053)
+  local_points     max 4.41736  med_rel 0.03278  (gate med < 0.047)
+  conf             max 0.01079  med_rel 0.00196  (gate med < 0.009)
+  points           max 4.19423  med_rel 0.34583  (gate med < 0.49)
+  scale            torch 17.608130  cpp 17.334747  rel 0.01553
+  GATE: PASS  [pi4 q8_0]
+== pi4 q8_0 build-vulkan (teaser) ==
+  pose16           max 0.10807  med_rel 0.01020  (gate med < 0.053)
+  local_points     max 4.67400  med_rel 0.02098  (gate med < 0.047)
+  conf             max 0.01083  med_rel 0.00228  (gate med < 0.009)
+  points           max 4.87926  med_rel 0.34569  (gate med < 0.49)
+  scale            torch 17.608130  cpp 17.576540  rel 0.00179
+  GATE: PASS  [pi4 q8_0]
+==================================
+TEASER MATRIX: 9/9 PASS, 0 FAIL

@@ -6,14 +6,14 @@ Official reference (reproduction.md, retrained ckpt, 2-100 views average): AUC 7
 
 | metric | cpp |
 |--------|--------|
-| metric_scale_abs_rel | 0.761340 |
-| pointmaps_abs_rel | 0.030212 |
-| pointmaps_inlier_thres_103 | 0.857513 |
-| z_depth_abs_rel | 0.020748 |
-| z_depth_inlier_thres_103 | 0.798804 |
-| ray_dirs_err_deg | 0.957834 |
-| pose_ate_rmse | 0.006436 |
-| pose_auc_5 | 76.461538 |
-| rot_err_deg | 0.751499 |
-| center_err | 1.801619 |
-| rot_auc_30 | 94.948718 |
+| metric_scale_abs_rel | 0.761323 |
+| pointmaps_abs_rel | 0.030312 |
+| pointmaps_inlier_thres_103 | 0.856309 |
+| z_depth_abs_rel | 0.020839 |
+| z_depth_inlier_thres_103 | 0.795783 |
+| ray_dirs_err_deg | 0.956227 |
+| pose_ate_rmse | 0.006554 |
+| pose_auc_5 | 77.384615 |
+| rot_err_deg | 0.766065 |
+| center_err | 1.796074 |
+| rot_auc_30 | 95.000000 |

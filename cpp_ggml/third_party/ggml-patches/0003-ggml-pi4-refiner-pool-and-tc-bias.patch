@@ -1,0 +1,401 @@
+diff --git a/include/ggml-cuda.h b/include/ggml-cuda.h
+index 8f9e8a5..4da0da0 100644
+--- a/include/ggml-cuda.h
++++ b/include/ggml-cuda.h
+@@ -56,6 +56,22 @@ GGML_BACKEND_API void ggml_cuda_submconv_fun(struct ggml_tensor * dst, int ith,
+ // Co<=128 only; deeper levels keep the im2col-f16 cuBLAS path.
+ GGML_BACKEND_API void ggml_cuda_submconv_tc_fun(struct ggml_tensor * dst, int ith, int nth, void * userdata);
+ 
++// mapggml patch 0003 (lev24): the tc node MAY carry an optional 4th source
++//   src[3] bias  F32 {Co} contiguous
++// added in the kernel epilogue (the same single f32 rounding as the
++// graph-level add it replaces). Allowed only when this returns true (v11, or
++// v13 with ksplit == 1); a bias on a split-K launch aborts.
++GGML_BACKEND_API bool ggml_cuda_submconv_tc_bias_foldable(int64_t N, int64_t CI, int64_t Co);
++
++// mapggml patch 0003 (lev24): fused pi4 DepthRefiner sparse pool. Node:
++//   ggml_custom_4d(ctx, F32, C, n_out, 1, 1, {x, i0, .., i7}, 9,
++//                  ggml_cuda_refiner_pool_fun, 1, nullptr)
++// x F16 or F32 {C, cap+1} contiguous (row cap = sentinel zero row),
++// i0..i7 I32 {n_out} (any value may be cap). dst[c, r] is the strictly
++// left-to-right f32 sum of the 8 gathered rows -- bit-identical to the
++// 8 x ggml_get_rows + 7 x ggml_add chain it replaces. CUDA backend only.
++GGML_BACKEND_API void ggml_cuda_refiner_pool_fun(struct ggml_tensor * dst, int ith, int nth, void * userdata);
++
+ #ifdef  __cplusplus
+ }
+ #endif
+diff --git a/src/ggml-cuda/ggml-cuda.cu b/src/ggml-cuda/ggml-cuda.cu
+index 0774ac0..b5a5af0 100644
+--- a/src/ggml-cuda/ggml-cuda.cu
++++ b/src/ggml-cuda/ggml-cuda.cu
+@@ -41,6 +41,7 @@
+ #include "ggml-cuda/pool2d.cuh"
+ #include "ggml-cuda/pool1d.cuh"
+ #include "ggml-cuda/quantize.cuh"
++#include "ggml-cuda/refiner_pool.cuh"
+ #include "ggml-cuda/rope.cuh"
+ #include "ggml-cuda/roll.cuh"
+ #include "ggml-cuda/scale.cuh"
+@@ -2102,6 +2103,11 @@ static bool ggml_cuda_compute_forward(ggml_backend_cuda_context & ctx, struct gg
+                     ggml_cuda_submconv_tc(ctx, dst);
+                     break;
+                 }
++                if (p.fun == ggml_cuda_refiner_pool_fun) {
++                    // patch 0003: fused pi4 refiner sparse pool
++                    ggml_cuda_refiner_pool(ctx, dst);
++                    break;
++                }
+                 return false;
+             }
+         case GGML_OP_ARGMAX:
+@@ -5222,14 +5228,30 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
+                 // mapggml: the tagged fused submconv kernels are
+                 // supported (x F16 {Ci,N}, idx I32 {N*27}, w F32 {27*Ci,Co};
+                 // the tc variant takes x F16 {Ci,N+1} with a sentinel zero
+-                // row and w F16)
++                // row and w F16). patch 0003: the tc node may carry an
++                // optional src[3] F32 bias, and the fused refiner pool node
++                // (x F16/F32 {C,cap+1}, 8 x I32 {n_out} index inputs) is
++                // supported too.
+                 ggml_custom_op_params p;
+                 memcpy(&p, op->op_params, sizeof(p));
+                 if (p.fun == ggml_cuda_submconv_tc_fun) {
+                     return op->type == GGML_TYPE_F32 &&
+                            op->src[0] != nullptr && op->src[0]->type == GGML_TYPE_F16 &&
+                            op->src[1] != nullptr && op->src[1]->type == GGML_TYPE_I32 &&
+-                           op->src[2] != nullptr && op->src[2]->type == GGML_TYPE_F16;
++                           op->src[2] != nullptr && op->src[2]->type == GGML_TYPE_F16 &&
++                           (op->src[3] == nullptr || op->src[3]->type == GGML_TYPE_F32);
++                }
++                if (p.fun == ggml_cuda_refiner_pool_fun) {
++                    if (op->type != GGML_TYPE_F32 || op->src[0] == nullptr ||
++                        (op->src[0]->type != GGML_TYPE_F16 && op->src[0]->type != GGML_TYPE_F32)) {
++                        return false;
++                    }
++                    for (int i = 1; i < 9; i++) {
++                        if (op->src[i] == nullptr || op->src[i]->type != GGML_TYPE_I32) {
++                            return false;
++                        }
++                    }
++                    return true;
+                 }
+                 return p.fun == ggml_cuda_submconv_fun &&
+                        op->type == GGML_TYPE_F32 &&
+diff --git a/src/ggml-cuda/refiner_pool.cu b/src/ggml-cuda/refiner_pool.cu
+new file mode 100644
+index 0000000..4f324a4
+--- /dev/null
++++ b/src/ggml-cuda/refiner_pool.cu
+@@ -0,0 +1,114 @@
++#include "refiner_pool.cuh"
++
++// mapggml patch 0003: fused pi4 DepthRefiner sparse pool (lev24).
++//
++// Contract (the graph builder emits this node on CUDA only):
++//   dst   F32 {C, n_out}
++//   src[0]     x   F16 or F32 {C, cap+1} contiguous; row `cap` = sentinel zero
++//   src[1..8]  idx I32 {n_out} each; any value may be `cap` (zero row)
++//
++// dst[c, r] = ((x[:, i0[r]] + x[:, i1[r]]) + x[:, i2[r]]) + ... + x[:, i7[r]]
++// accumulated in F32 strictly left to right, exactly the chain the builder
++// used to emit: ggml_get_rows(x, idx_k) (F16 -> F32 widening is exact) then
++// six ggml_add's over F32 {C, n_out} tensors. Bit-identical by construction:
++// the kernel performs the same eight widenings and the same seven f32 adds
++// in the same order, one rounding each.
++//
++// Thread = one (channel, row) element with the channel fastest, so a warp
++// reads consecutive channels of one gathered row (coalesced) and the eight
++// index loads are a broadcast.
++
++template <typename T>
++__device__ __forceinline__ float refiner_pool_widen(T v);
++
++template <>
++__device__ __forceinline__ float refiner_pool_widen<__half>(__half v) {
++    return __half2float(v);
++}
++
++template <>
++__device__ __forceinline__ float refiner_pool_widen<float>(float v) {
++    return v;
++}
++
++template <typename T>
++__global__ void refiner_pool_sum(
++        const T * __restrict__ x,
++        const int * __restrict__ i0, const int * __restrict__ i1,
++        const int * __restrict__ i2, const int * __restrict__ i3,
++        const int * __restrict__ i4, const int * __restrict__ i5,
++        const int * __restrict__ i6, const int * __restrict__ i7,
++        float * __restrict__ dst, int64_t total, int c_shift) {
++    const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
++    if (i >= total) {
++        return;
++    }
++    const int64_t r = i >> c_shift;
++    const int64_t c = i & ((1ll << c_shift) - 1);
++    const int64_t C = 1ll << c_shift;
++    // left to right: no reassociation, one f32 rounding per add
++    float v = refiner_pool_widen(x[(size_t) i0[r] * C + c]);
++    v = v + refiner_pool_widen(x[(size_t) i1[r] * C + c]);
++    v = v + refiner_pool_widen(x[(size_t) i2[r] * C + c]);
++    v = v + refiner_pool_widen(x[(size_t) i3[r] * C + c]);
++    v = v + refiner_pool_widen(x[(size_t) i4[r] * C + c]);
++    v = v + refiner_pool_widen(x[(size_t) i5[r] * C + c]);
++    v = v + refiner_pool_widen(x[(size_t) i6[r] * C + c]);
++    v = v + refiner_pool_widen(x[(size_t) i7[r] * C + c]);
++    dst[i] = v;
++}
++
++static int log2_exact(int64_t c) {
++    int s = 0;
++    while ((1ll << s) < c) {
++        s++;
++    }
++    return s;
++}
++
++void ggml_cuda_refiner_pool(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
++    const ggml_tensor * x = dst->src[0];
++    for (int k = 0; k < 8; k++) {
++        const ggml_tensor * idx = dst->src[1 + k];
++        GGML_ASSERT(idx != nullptr && idx->type == GGML_TYPE_I32 && ggml_is_contiguous(idx));
++        GGML_ASSERT(idx->ne[0] == dst->ne[1]);
++    }
++    GGML_ASSERT(dst->type == GGML_TYPE_F32 && ggml_is_contiguous(dst));
++    GGML_ASSERT(dst->ne[2] == 1 && dst->ne[3] == 1);
++    GGML_ASSERT(ggml_is_contiguous(x) && x->ne[2] == 1 && x->ne[3] == 1);
++    GGML_ASSERT(x->ne[0] == dst->ne[0] && (x->type == GGML_TYPE_F16 || x->type == GGML_TYPE_F32));
++
++    const int64_t C = dst->ne[0];
++    const int64_t n = dst->ne[1];
++    const int64_t total = C * n;
++    GGML_ASSERT((C & (C - 1)) == 0 && C >= 32 && C <= 512);
++    const int c_shift = log2_exact(C);
++
++    const int * ix[8];
++    for (int k = 0; k < 8; k++) {
++        ix[k] = (const int *) dst->src[1 + k]->data;
++    }
++    const int threads = 256;
++    const int64_t blocks = (total + threads - 1) / threads;
++    cudaStream_t stream = ctx.stream();
++
++#define REFINER_POOL_IDXS ix[0], ix[1], ix[2], ix[3], ix[4], ix[5], ix[6], ix[7]
++    if (x->type == GGML_TYPE_F16) {
++        refiner_pool_sum<__half><<<blocks, threads, 0, stream>>>(
++            (const __half *) x->data, REFINER_POOL_IDXS, (float *) dst->data, total, c_shift);
++    } else {
++        refiner_pool_sum<float><<<blocks, threads, 0, stream>>>(
++            (const float *) x->data, REFINER_POOL_IDXS, (float *) dst->data, total, c_shift);
++    }
++#undef REFINER_POOL_IDXS
++}
++
++// Generic-custom-op entry: never actually invoked on CUDA (the backend
++// dispatches on the fun tag before calling it); see submconv.cu.
++void ggml_cuda_refiner_pool_fun(ggml_tensor * dst, int ith, int nth, void * userdata) {
++    GGML_UNUSED(dst);
++    GGML_UNUSED(ith);
++    GGML_UNUSED(nth);
++    GGML_UNUSED(userdata);
++    GGML_ABORT("refiner_pool custom op evaluated outside the CUDA backend");
++}
+diff --git a/src/ggml-cuda/refiner_pool.cuh b/src/ggml-cuda/refiner_pool.cuh
+new file mode 100644
+index 0000000..089c485
+--- /dev/null
++++ b/src/ggml-cuda/refiner_pool.cuh
+@@ -0,0 +1,13 @@
++#pragma once
++
++#include "common.cuh"
++
++// Fused pi4 DepthRefiner sparse pool (2x2 mean): one kernel replaces the
++// 8 x get_rows + 7 x add chain over a sentinel-padded source. Dispatched
++// from ggml-cuda.cu on GGML_OP_CUSTOM nodes whose
++// op_params.fun == ggml_cuda_refiner_pool_fun; the graph builder only emits
++// this node on the CUDA backend.
++void ggml_cuda_refiner_pool(ggml_backend_cuda_context & ctx, ggml_tensor * dst);
++
++// Tag stored in ggml_custom_op_params.fun by the graph builder.
++void ggml_cuda_refiner_pool_fun(ggml_tensor * dst, int ith, int nth, void * userdata);
+diff --git a/src/ggml-cuda/submconv_tc.cu b/src/ggml-cuda/submconv_tc.cu
+index 87587af..28cb414 100644
+--- a/src/ggml-cuda/submconv_tc.cu
++++ b/src/ggml-cuda/submconv_tc.cu
+@@ -57,14 +57,24 @@
+ // Fragment layouts probe-verified in tests/tc_probe.cu (ldmatrix.x4
+ // non-trans A [m][k]; B lane holds w[co][k][ci0+kk+(lane%4)*2+{0,1}]
+ // and +8; C epilogue r0=lane/4, c0=(lane%4)*2, acc[2,3] at r0+8).
++//
++// patch 0003 (lev24): optional `bias` (F32 {Co}, src[3] of the node) is
++// added in the epilogue, one f32 rounding per element == the graph-level
++// ggml_add it replaces. Only for non-split launches (v11 always; v13 with
++// ksplit == 1 -- the dispatcher passes nullptr otherwise and the builder
++// never attaches a bias to a split launch).
+ 
+-#define SUBMCONV_TC_WPB 8
++// epilogue: acc + bias[col], or a plain store without a bias source
++// (nullptr test is warp-uniform)
++static __device__ __forceinline__ float submconv_tc_epilogue(float acc, const float * __restrict__ bias, int col) {
++    return bias == nullptr ? acc : acc + bias[col];
++}
+ 
+ template <int CI>
+ __global__ void __launch_bounds__(256) submconv_tc_v11(
+         const __half * __restrict__ x, const int * __restrict__ idx,
+-        const __half * __restrict__ w16, float * __restrict__ out,
+-        int N, int Co) {
++        const __half * __restrict__ w16, const float * __restrict__ bias,
++        float * __restrict__ out, int N, int Co) {
+     constexpr int BK = 32, PAD = 8;
+     constexpr int AS2 = (BK + PAD) / 2;      // 20 half2 per A row
+     extern __shared__ __half2 smem11[];
+@@ -156,11 +166,13 @@ __global__ void __launch_bounds__(256) submconv_tc_v11(
+         const int c0 = n0 + (lane % 4) * 2;
+ #pragma unroll
+         for (int ntt = 0; ntt < 4; ntt++) {
+-            if (r0 < N && c0 + ntt * 8 + 1 < Co) {
+-                float * o = out + (size_t) r0 * Co + c0 + ntt * 8;
+-                o[0] = acc[ntt][0]; o[1] = acc[ntt][1];
+-                o[(size_t) 8 * Co + 0] = acc[ntt][2];
+-                o[(size_t) 8 * Co + 1] = acc[ntt][3];
++            const int cc = c0 + ntt * 8;
++            if (r0 < N && cc + 1 < Co) {
++                float * o = out + (size_t) r0 * Co + cc;
++                o[0] = submconv_tc_epilogue(acc[ntt][0], bias, cc);
++                o[1] = submconv_tc_epilogue(acc[ntt][1], bias, cc + 1);
++                o[(size_t) 8 * Co + 0] = submconv_tc_epilogue(acc[ntt][2], bias, cc);
++                o[(size_t) 8 * Co + 1] = submconv_tc_epilogue(acc[ntt][3], bias, cc + 1);
+             }
+         }
+     }
+@@ -169,8 +181,8 @@ __global__ void __launch_bounds__(256) submconv_tc_v11(
+ template <int CI, int NT>
+ __global__ void __launch_bounds__(256, 1) submconv_tc_v13(
+         const __half * __restrict__ x, const int * __restrict__ idx,
+-        const __half * __restrict__ w16, float * __restrict__ out,
+-        int N, int Co, int ksplit) {
++        const __half * __restrict__ w16, const float * __restrict__ bias,
++        float * __restrict__ out, int N, int Co, int ksplit) {
+     constexpr int BK = 32, PAD = 8;
+     constexpr int AS2 = (BK + PAD) / 2;
+     extern __shared__ __half2 smem13[];
+@@ -269,10 +281,10 @@ __global__ void __launch_bounds__(256, 1) submconv_tc_v13(
+             if (r0 < N && cc + 1 < Co) {
+                 float * o = out + (size_t) r0 * Co + cc;
+                 if (ksplit == 1) {
+-                    o[0] = acc[nt * 16 + ntt * 4 + 0];
+-                    o[1] = acc[nt * 16 + ntt * 4 + 1];
+-                    o[(size_t) 8 * Co + 0] = acc[nt * 16 + ntt * 4 + 2];
+-                    o[(size_t) 8 * Co + 1] = acc[nt * 16 + ntt * 4 + 3];
++                    o[0] = submconv_tc_epilogue(acc[nt * 16 + ntt * 4 + 0], bias, cc);
++                    o[1] = submconv_tc_epilogue(acc[nt * 16 + ntt * 4 + 1], bias, cc + 1);
++                    o[(size_t) 8 * Co + 0] = submconv_tc_epilogue(acc[nt * 16 + ntt * 4 + 2], bias, cc);
++                    o[(size_t) 8 * Co + 1] = submconv_tc_epilogue(acc[nt * 16 + ntt * 4 + 3], bias, cc + 1);
+                 } else {
+                     // split-K partial: dst was zeroed before launch
+                     atomicAdd(o + 0, acc[nt * 16 + ntt * 4 + 0]);
+@@ -289,6 +301,7 @@ void ggml_cuda_submconv_tc(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
+     const ggml_tensor * x   = dst->src[0];
+     const ggml_tensor * idx = dst->src[1];
+     const ggml_tensor * w16 = dst->src[2];
++    const ggml_tensor * bias = dst->src[3];   // patch 0003: optional F32 {Co}
+     GGML_ASSERT(x->type == GGML_TYPE_F16);
+     GGML_ASSERT(idx->type == GGML_TYPE_I32);
+     GGML_ASSERT(w16->type == GGML_TYPE_F16);
+@@ -301,6 +314,11 @@ void ggml_cuda_submconv_tc(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
+     GGML_ASSERT(w16->ne[0] == (int64_t) V * CI && w16->ne[1] == Co);
+     GGML_ASSERT(dst->ne[1] == N && V == 27);
+     GGML_ASSERT(Co <= 128);
++    if (bias) {
++        GGML_ASSERT(bias->type == GGML_TYPE_F32 && ggml_is_contiguous(bias) &&
++                    bias->ne[0] == Co);
++    }
++    const float * pbias = bias ? (const float *) bias->data : nullptr;
+ 
+     const int threads = SUBMCONV_TC_WPB * 32;
+     const int rowblocks = (N + SUBMCONV_TC_WPB * 16 - 1) /
+@@ -314,21 +332,16 @@ void ggml_cuda_submconv_tc(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
+             case 32:
+                 submconv_tc_v11<32><<<rowblocks, threads, smem, stream>>>(
+                     (const __half *) x->data, (const int *) idx->data,
+-                    (const __half *) w16->data, (float *) dst->data, N, Co);
++                    (const __half *) w16->data, pbias, (float *) dst->data, N, Co);
+                 break;
+             default:
+                 GGML_ABORT("submconv_tc: v11 unsupported Ci=%d", CI);
+         }
+         return;
+     }
+-    // v13: K-outer/co-inner + split-K. ksplit grows while the row grid
+-    // alone underfills the 128 SMs and nsteps stays divisible.
+-    const int nsteps = 27 * CI / 32;
+-    int ksplit = 1;
+-    while (ksplit < 16 && rowblocks * ksplit < 128 &&
+-           nsteps % (ksplit * 2) == 0) {
+-        ksplit *= 2;
+-    }
++    // v13: K-outer/co-inner + split-K (submconv_tc_ksplit in the .cuh).
++    const int ksplit = submconv_tc_ksplit(N, CI);
++    GGML_ASSERT(bias == nullptr || ksplit == 1);   // bias is not split-safe
+     const dim3 grid(rowblocks, ksplit);
+     if (ksplit > 1) {
+         CUDA_CHECK(cudaMemsetAsync(dst->data, 0, (size_t) N * Co * 4, stream));
+@@ -338,7 +351,7 @@ void ggml_cuda_submconv_tc(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
+ #define SUBMCONV_TC_LAUNCH(CI_VAL, NT_VAL)                                   \
+     submconv_tc_v13<CI_VAL, NT_VAL><<<grid, threads, smem, stream>>>(        \
+         (const __half *) x->data, (const int *) idx->data,                   \
+-        (const __half *) w16->data, (float *) dst->data, N, Co, ksplit)
++        (const __half *) w16->data, pbias, (float *) dst->data, N, Co, ksplit)
+ 
+     switch (CI) {
+         case 64:
+@@ -360,6 +373,10 @@ void ggml_cuda_submconv_tc(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
+ #undef SUBMCONV_TC_LAUNCH
+ }
+ 
++bool ggml_cuda_submconv_tc_bias_foldable(int64_t N, int64_t CI, int64_t Co) {
++    return Co <= 32 || submconv_tc_ksplit(N, CI) == 1;
++}
++
+ // Generic-custom-op entry: never actually invoked on CUDA (the backend
+ // dispatches on the fun tag before calling it); see submconv.cu.
+ void ggml_cuda_submconv_tc_fun(ggml_tensor * dst, int ith, int nth, void * userdata) {
+diff --git a/src/ggml-cuda/submconv_tc.cuh b/src/ggml-cuda/submconv_tc.cuh
+index c2334b8..5b54aa0 100644
+--- a/src/ggml-cuda/submconv_tc.cuh
++++ b/src/ggml-cuda/submconv_tc.cuh
+@@ -12,6 +12,30 @@ void ggml_cuda_submconv_tc(ggml_backend_cuda_context & ctx, ggml_tensor * dst);
+ // Tag stored in ggml_custom_op_params.fun by the graph builder.
+ void ggml_cuda_submconv_tc_fun(ggml_tensor * dst, int ith, int nth, void * userdata);
+ 
++// patch 0003 (lev24): the tc node MAY carry an optional 4th source
++//   src[3] bias  F32 {Co} contiguous
++// that the kernel adds in its epilogue (one f32 add per element -- the same
++// rounding as the graph-level ggml_add it replaces). Only defined for a
++// non-split launch: the builder asks ggml_cuda_submconv_tc_bias_foldable()
++// first (exported in ggml-cuda.h), and the dispatcher aborts on a node that
++// carries a bias into a ksplit > 1 launch (the atomicAdd order is not
++// reproducible there, so those levels keep the separate graph add).
++
++#define SUBMCONV_TC_WPB 8
++
++// Split-K factor the dispatcher uses for v13: grows while the row grid
++// alone underfills the 128 SMs and nsteps stays divisible. Single source of
++// truth for both the launch and the bias-fold decision.
++static inline int submconv_tc_ksplit(int64_t N, int64_t CI) {
++    const int rowblocks = (int) ((N + SUBMCONV_TC_WPB * 16 - 1) / (SUBMCONV_TC_WPB * 16));
++    const int nsteps    = (int) (27 * CI / 32);
++    int ksplit = 1;
++    while (ksplit < 16 && rowblocks * ksplit < 128 && nsteps % (ksplit * 2) == 0) {
++        ksplit *= 2;
++    }
++    return ksplit;
++}
++
+ // mma.m16n8k16 row.col f32.f16.f16.f32: acc[4] is the C/D fragment
+ // (lvalue array — the "+f" constraints need acc[i], not a pointer).
+ #define MMA_M16N8K16(acc, a, b) \

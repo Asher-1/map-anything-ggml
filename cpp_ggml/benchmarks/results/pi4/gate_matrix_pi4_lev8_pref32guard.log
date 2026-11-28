@@ -1,0 +1,119 @@
+== pi4 f16 build-cpu ==
+  pose16           max 0.02987  med_rel 0.00459  (gate med < 0.053)
+  local_points     max 1.41866  med_rel 0.00755  (gate med < 0.047)
+  conf             max 0.01652  med_rel 0.00293  (gate med < 0.009)
+  points           max 1.39447  med_rel 0.04465  (gate med < 0.49)
+  scale            torch 4.978844  cpp 4.933733  rel 0.00906
+  tracks_2d        max 70.37851  mean 1.300984  (gate mean < 3.6, max < 125)
+  visibility       max 0.11523  mean 0.005722  (gate mean < 0.015, max < 0.3)
+  track_conf       max 0.11778  mean 0.004526  (gate mean < 0.012, max < 0.3)
+  dynamic_mask     max 0.10681  mean 0.002763  (gate mean < 0.01, max < 0.2)
+  tracks_3d        max 1.75058  mean 0.061652  (gate mean < 0.15, max < 2.6)
+  tracks_3d NaN    agree 0.999380  (gate > 0.996)
+  GATE: PASS  [pi4 f16]
+== pi4 f16 build-cuda ==
+  pose16           max 0.01999  med_rel 0.00350  (gate med < 0.053)
+  local_points     max 1.00158  med_rel 0.00824  (gate med < 0.047)
+  conf             max 0.01769  med_rel 0.00332  (gate med < 0.009)
+  points           max 0.87274  med_rel 0.04508  (gate med < 0.49)
+  scale            torch 4.978844  cpp 4.978496  rel 0.00007
+  tracks_2d        max 77.47540  mean 1.418811  (gate mean < 3.6, max < 125)
+  visibility       max 0.12361  mean 0.006357  (gate mean < 0.015, max < 0.3)
+  track_conf       max 0.13657  mean 0.004854  (gate mean < 0.012, max < 0.3)
+  dynamic_mask     max 0.10639  mean 0.002539  (gate mean < 0.01, max < 0.2)
+  tracks_3d        max 1.76443  mean 0.063850  (gate mean < 0.15, max < 2.6)
+  tracks_3d NaN    agree 0.999352  (gate > 0.996)
+  GATE: PASS  [pi4 f16]
+== pi4 f16 build-vulkan ==
+  pose16           max 0.05931  med_rel 0.00855  (gate med < 0.053)
+  local_points     max 2.20649  med_rel 0.00938  (gate med < 0.047)
+  conf             max 0.02373  med_rel 0.00427  (gate med < 0.009)
+  points           max 1.97760  med_rel 0.06314  (gate med < 0.49)
+  scale            torch 4.978844  cpp 4.946023  rel 0.00659
+  tracks_2d        max 83.52518  mean 2.493513  (gate mean < 3.6, max < 125)
+  visibility       max 0.19679  mean 0.010430  (gate mean < 0.015, max < 0.3)
+  track_conf       max 0.21108  mean 0.007877  (gate mean < 0.012, max < 0.3)
+  dynamic_mask     max 0.12142  mean 0.003452  (gate mean < 0.01, max < 0.2)
+  tracks_3d        max 1.78674  mean 0.089754  (gate mean < 0.15, max < 2.6)
+  tracks_3d NaN    agree 0.998623  (gate > 0.996)
+  GATE: PASS  [pi4 f16]
+== pi4 f32 build-cpu ==
+  pose16           max 0.02908  med_rel 0.00443  (gate med < 0.053)
+  local_points     max 1.19841  med_rel 0.00748  (gate med < 0.047)
+  conf             max 0.01652  med_rel 0.00292  (gate med < 0.009)
+  points           max 1.16885  med_rel 0.04056  (gate med < 0.49)
+  scale            torch 4.978844  cpp 4.932161  rel 0.00938
+  tracks_2d        max 70.73123  mean 1.278957  (gate mean < 3.6, max < 125)
+  visibility       max 0.11503  mean 0.005669  (gate mean < 0.015, max < 0.3)
+  track_conf       max 0.11654  mean 0.004490  (gate mean < 0.012, max < 0.3)
+  dynamic_mask     max 0.10673  mean 0.002772  (gate mean < 0.01, max < 0.2)
+  tracks_3d        max 1.74553  mean 0.056437  (gate mean < 0.15, max < 2.6)
+  tracks_3d NaN    agree 0.999359  (gate > 0.996)
+  GATE: PASS  [pi4 f32]
+== pi4 f32 build-cuda ==
+  pose16           max 0.02139  med_rel 0.00359  (gate med < 0.053)
+  local_points     max 3.31797  med_rel 0.00890  (gate med < 0.047)
+  conf             max 0.01656  med_rel 0.00310  (gate med < 0.009)
+  points           max 3.51895  med_rel 0.06198  (gate med < 0.49)
+  scale            torch 4.978844  cpp 4.980941  rel 0.00042
+  tracks_2d        max 81.12921  mean 1.510504  (gate mean < 3.6, max < 125)
+  visibility       max 0.13614  mean 0.006587  (gate mean < 0.015, max < 0.3)
+  track_conf       max 0.14328  mean 0.004958  (gate mean < 0.012, max < 0.3)
+  dynamic_mask     max 0.10657  mean 0.002492  (gate mean < 0.01, max < 0.2)
+  tracks_3d        max 3.49012  mean 0.080868  (gate mean < 0.15, max < 2.6)  [FAIL]
+  tracks_3d NaN    agree 0.999336  (gate > 0.996)
+  GATE: FAIL  [pi4 f32]
+== pi4 f32 build-vulkan ==
+  pose16           max 0.05988  med_rel 0.00869  (gate med < 0.053)
+  local_points     max 1.87051  med_rel 0.00923  (gate med < 0.047)
+  conf             max 0.02331  med_rel 0.00421  (gate med < 0.009)
+  points           max 1.83214  med_rel 0.06428  (gate med < 0.49)
+  scale            torch 4.978844  cpp 4.944902  rel 0.00682
+  tracks_2d        max 87.28061  mean 2.501089  (gate mean < 3.6, max < 125)
+  visibility       max 0.20453  mean 0.010390  (gate mean < 0.015, max < 0.3)
+  track_conf       max 0.20312  mean 0.007741  (gate mean < 0.012, max < 0.3)
+  dynamic_mask     max 0.12175  mean 0.003526  (gate mean < 0.01, max < 0.2)
+  tracks_3d        max 1.79046  mean 0.095503  (gate mean < 0.15, max < 2.6)
+  tracks_3d NaN    agree 0.998669  (gate > 0.996)
+  GATE: PASS  [pi4 f32]
+== pi4 q8_0 build-cpu ==
+  pose16           max 0.08777  med_rel 0.01287  (gate med < 0.053)
+  local_points     max 0.77115  med_rel 0.00936  (gate med < 0.047)
+  conf             max 0.01343  med_rel 0.00217  (gate med < 0.009)
+  points           max 0.73929  med_rel 0.08014  (gate med < 0.49)
+  scale            torch 4.978844  cpp 5.056318  rel 0.01556
+  tracks_2d        max 63.90262  mean 1.315699  (gate mean < 3.6, max < 125)
+  visibility       max 0.16070  mean 0.006056  (gate mean < 0.015, max < 0.3)
+  track_conf       max 0.19033  mean 0.004919  (gate mean < 0.012, max < 0.3)
+  dynamic_mask     max 0.10165  mean 0.004525  (gate mean < 0.01, max < 0.2)
+  tracks_3d        max 1.33767  mean 0.085746  (gate mean < 0.15, max < 2.6)
+  tracks_3d NaN    agree 0.997517  (gate > 0.996)
+  GATE: PASS  [pi4 q8_0]
+== pi4 q8_0 build-cuda ==
+  pose16           max 0.06982  med_rel 0.00850  (gate med < 0.053)
+  local_points     max 0.74509  med_rel 0.01987  (gate med < 0.047)
+  conf             max 0.02295  med_rel 0.00561  (gate med < 0.009)
+  points           max 0.65701  med_rel 0.06552  (gate med < 0.49)
+  scale            torch 4.978844  cpp 5.116296  rel 0.02761
+  tracks_2d        max 45.89117  mean 1.535879  (gate mean < 3.6, max < 125)
+  visibility       max 0.15855  mean 0.006187  (gate mean < 0.015, max < 0.3)
+  track_conf       max 0.14966  mean 0.004993  (gate mean < 0.012, max < 0.3)
+  dynamic_mask     max 0.10646  mean 0.004970  (gate mean < 0.01, max < 0.2)
+  tracks_3d        max 1.80550  mean 0.076590  (gate mean < 0.15, max < 2.6)
+  tracks_3d NaN    agree 0.998997  (gate > 0.996)
+  GATE: PASS  [pi4 q8_0]
+== pi4 q8_0 build-vulkan ==
+  pose16           max 0.08219  med_rel 0.01032  (gate med < 0.053)
+  local_points     max 0.89369  med_rel 0.02552  (gate med < 0.047)
+  conf             max 0.02646  med_rel 0.00631  (gate med < 0.009)
+  points           max 0.79686  med_rel 0.07880  (gate med < 0.49)
+  scale            torch 4.978844  cpp 5.136230  rel 0.03161
+  tracks_2d        max 75.82593  mean 1.807232  (gate mean < 3.6, max < 125)
+  visibility       max 0.18871  mean 0.007287  (gate mean < 0.015, max < 0.3)
+  track_conf       max 0.14305  mean 0.005603  (gate mean < 0.012, max < 0.3)
+  dynamic_mask     max 0.12818  mean 0.006567  (gate mean < 0.01, max < 0.2)
+  tracks_3d        max 1.79403  mean 0.093850  (gate mean < 0.15, max < 2.6)
+  tracks_3d NaN    agree 0.999298  (gate > 0.996)
+  GATE: PASS  [pi4 q8_0]
+==================================
+MATRIX: 8/9 PASS, 1 FAIL

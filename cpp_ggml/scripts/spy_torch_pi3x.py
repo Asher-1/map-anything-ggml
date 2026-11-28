@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Dump Pi3X final outputs (f32) for parity against the C++ pi3x builder.
 
-Usage (PYTHONPATH=/tmp/torch_cuda_lib:<repo>):
+Usage (PYTHONPATH=<repo>; python = a CUDA-torch env, e.g. ~/anaconda3/envs/python3.13/bin/python):
   python3 scripts/spy_torch_pi3x.py <frames.bin> <H> <W> <S> <out_prefix>
 
 Writes <prefix>.pose16.bin (S,16 camera-to-world row-major, translations

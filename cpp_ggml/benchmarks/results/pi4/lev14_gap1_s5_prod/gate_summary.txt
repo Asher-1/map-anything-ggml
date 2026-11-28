@@ -1,0 +1,107 @@
+### G1 kart default (9)
+== pi4 f16 build-cpu ==
+  GATE: PASS  [pi4 f16]
+== pi4 f16 build-cuda ==
+  GATE: PASS  [pi4 f16]
+== pi4 f16 build-vulkan ==
+  GATE: PASS  [pi4 f16]
+== pi4 f32 build-cpu ==
+  GATE: PASS  [pi4 f32]
+== pi4 f32 build-cuda ==
+  GATE: PASS  [pi4 f32]
+== pi4 f32 build-vulkan ==
+  GATE: PASS  [pi4 f32]
+== pi4 q8_0 build-cpu ==
+  GATE: PASS  [pi4 q8_0]
+== pi4 q8_0 build-cuda ==
+  GATE: PASS  [pi4 q8_0]
+== pi4 q8_0 build-vulkan ==
+  GATE: PASS  [pi4 q8_0]
+MATRIX: 9/9 PASS, 0 FAIL
+### G2 kart f16act (6)
+== pi4 f16 build-cuda ==
+  GATE: PASS  [pi4 f16]
+== pi4 f16 build-vulkan ==
+  GATE: PASS  [pi4 f16]
+== pi4 f32 build-cuda ==
+  GATE: PASS  [pi4 f32]
+== pi4 f32 build-vulkan ==
+  GATE: PASS  [pi4 f32]
+== pi4 q8_0 build-cuda ==
+  GATE: PASS  [pi4 q8_0]
+== pi4 q8_0 build-vulkan ==
+  GATE: PASS  [pi4 q8_0]
+MATRIX: 6/6 PASS, 0 FAIL
+### G3 teaser default (9)
+== pi4 f16 build-cpu (teaser) ==
+  GATE: PASS  [pi4 f16]
+== pi4 f16 build-cuda (teaser) ==
+  GATE: PASS  [pi4 f16]
+== pi4 f16 build-vulkan (teaser) ==
+  GATE: PASS  [pi4 f16]
+== pi4 f32 build-cpu (teaser) ==
+  GATE: PASS  [pi4 f32]
+== pi4 f32 build-cuda (teaser) ==
+  GATE: PASS  [pi4 f32]
+== pi4 f32 build-vulkan (teaser) ==
+  GATE: PASS  [pi4 f32]
+== pi4 q8_0 build-cpu (teaser) ==
+  GATE: PASS  [pi4 q8_0]
+== pi4 q8_0 build-cuda (teaser) ==
+  GATE: PASS  [pi4 q8_0]
+== pi4 q8_0 build-vulkan (teaser) ==
+  GATE: PASS  [pi4 q8_0]
+MATRIX: 9/9 PASS, 0 FAIL
+### G4 teaser f16act (6)
+== pi4 f16 build-cuda (teaser) ==
+  GATE: PASS  [pi4 f16]
+== pi4 f16 build-vulkan (teaser) ==
+  GATE: PASS  [pi4 f16]
+== pi4 f32 build-cuda (teaser) ==
+  GATE: PASS  [pi4 f32]
+== pi4 f32 build-vulkan (teaser) ==
+  GATE: PASS  [pi4 f32]
+== pi4 q8_0 build-cuda (teaser) ==
+  GATE: PASS  [pi4 q8_0]
+== pi4 q8_0 build-vulkan (teaser) ==
+  GATE: PASS  [pi4 q8_0]
+MATRIX: 6/6 PASS, 0 FAIL
+### G5 fleet Vulkan (18)
+== vggt_omega f16 build-vulkan ==
+  GATE: PASS  [vggt_omega f16]
+== vggt_omega q8_0 build-vulkan ==
+  GATE: PASS  [vggt_omega q8_0]
+== vggt_omega q6_K build-vulkan ==
+  GATE: PASS  [vggt_omega q6_K]
+== pi3 f16 build-vulkan ==
+  GATE: PASS  [pi3 f16]
+== pi3 q8_0 build-vulkan ==
+  GATE: PASS  [pi3 q8_0]
+== pi3 q5_K build-vulkan ==
+  GATE: PASS  [pi3 q5_K]
+== pi3x f16 build-vulkan ==
+  GATE: PASS  [pi3x f16]
+== pi3x q8_0 build-vulkan ==
+  GATE: PASS  [pi3x q8_0]
+== pi3x q6_K build-vulkan ==
+  GATE: PASS  [pi3x q6_K]
+== mapanything f16 build-vulkan ==
+  GATE: PASS  [mapanything f16]
+== mapanything q8_0 build-vulkan ==
+  GATE: PASS  [mapanything q8_0]
+== mapanything q6_K build-vulkan ==
+  GATE: PASS  [mapanything q6_K]
+== vggt f16 build-vulkan ==
+  GATE: PASS  [vggt f16]
+== vggt q8_0 build-vulkan ==
+  GATE: PASS  [vggt q8_0]
+== vggt q5_K build-vulkan ==
+  GATE: PASS  [vggt q5_K]
+== dust3r f16 build-vulkan ==
+  GATE: PASS  [dust3r f16]
+== dust3r q8_0 build-vulkan ==
+  GATE: PASS  [dust3r q8_0]
+== dust3r q6_K build-vulkan ==
+  GATE: PASS  [dust3r q6_K]
+MATRIX: 18/18 PASS, 0 FAIL
+### GATES DONE

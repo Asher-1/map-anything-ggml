@@ -1,0 +1,41 @@
+== pi4 f16 build-cuda ==
+  pose16           max 0.10160  med_rel 0.01435  (gate med < 0.058)
+  local_points     max 1.55771  med_rel 0.01213  (gate med < 0.047)
+  conf             max 0.01504  med_rel 0.00225  (gate med < 0.009)
+  points           max 1.48756  med_rel 0.08303  (gate med < 0.49)
+  scale            torch 4.978844  cpp 4.884552  rel 0.01894
+  tracks_2d        max 80.10442  mean 3.063884  (gate mean < 4.3, max < 125)
+  visibility       max 0.22951  mean 0.013853  (gate mean < 0.02, max < 0.33)
+  track_conf       max 0.21668  mean 0.009414  (gate mean < 0.014, max < 0.31)
+  dynamic_mask     max 0.13003  mean 0.003206  (gate mean < 0.01, max < 0.2)
+  tracks_3d        max 1.77040  mean 0.114227  (gate mean < 0.16, max < 2.6)
+  tracks_3d NaN    agree 0.998560  (gate > 0.996)
+  GATE: PASS  [pi4 f16]
+== pi4 f32 build-cuda ==
+  pose16           max 0.09533  med_rel 0.01337  (gate med < 0.058)
+  local_points     max 1.71465  med_rel 0.01292  (gate med < 0.047)
+  conf             max 0.01414  med_rel 0.00217  (gate med < 0.009)
+  points           max 1.65169  med_rel 0.07571  (gate med < 0.49)
+  scale            torch 4.978844  cpp 4.875072  rel 0.02084
+  tracks_2d        max 75.61813  mean 2.688224  (gate mean < 4.3, max < 125)
+  visibility       max 0.23178  mean 0.012223  (gate mean < 0.02, max < 0.33)
+  track_conf       max 0.20280  mean 0.008411  (gate mean < 0.014, max < 0.31)
+  dynamic_mask     max 0.12598  mean 0.002929  (gate mean < 0.01, max < 0.2)
+  tracks_3d        max 1.76644  mean 0.102749  (gate mean < 0.16, max < 2.6)
+  tracks_3d NaN    agree 0.998690  (gate > 0.996)
+  GATE: PASS  [pi4 f32]
+== pi4 q8_0 build-cuda ==
+  pose16           max 0.01297  med_rel 0.00231  (gate med < 0.058)
+  local_points     max 0.83496  med_rel 0.01056  (gate med < 0.047)
+  conf             max 0.01698  med_rel 0.00362  (gate med < 0.009)
+  points           max 1.01662  med_rel 0.04959  (gate med < 0.49)
+  scale            torch 4.978844  cpp 5.009099  rel 0.00608
+  tracks_2d        max 75.32449  mean 1.655945  (gate mean < 4.3, max < 125)
+  visibility       max 0.17822  mean 0.008245  (gate mean < 0.02, max < 0.33)
+  track_conf       max 0.17560  mean 0.005769  (gate mean < 0.014, max < 0.31)
+  dynamic_mask     max 0.11749  mean 0.004194  (gate mean < 0.01, max < 0.2)
+  tracks_3d        max 1.81441  mean 0.070260  (gate mean < 0.16, max < 2.6)
+  tracks_3d NaN    agree 0.998970  (gate > 0.996)
+  GATE: PASS  [pi4 q8_0]
+==================================
+MATRIX: 3/3 PASS, 0 FAIL

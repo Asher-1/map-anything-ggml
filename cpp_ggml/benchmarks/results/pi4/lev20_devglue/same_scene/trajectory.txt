@@ -1,0 +1,18 @@
+09:49:07 torch_r1_start load=[2911@17% 5139@17% ] util=32
+09:49:14 torch_r1_end load=[2911@5% 5139@3% ] util=8
+09:49:14 cuda_r1_start load=[2911@5% 5139@3% ] util=8
+09:49:20 cuda_r1_end load=[2911@5% 5139@1% ] util=7
+09:49:20 vulkan_r1_start load=[2911@7% 5139@1% ] util=7
+09:49:26 vulkan_r1_end load=[2725@1% 2911@5% ] util=7
+09:49:26 torch_r2_start load=[2725@1% 2911@6% ] util=7
+09:49:33 torch_r2_end load=[2911@6% 5139@3% ] util=9
+09:49:33 cuda_r2_start load=[2911@7% 5139@3% ] util=9
+09:49:39 cuda_r2_end load=[2725@1% 2911@4% 5139@2% ] util=9
+09:49:39 vulkan_r2_start load=[2725@1% 2911@4% 5139@2% ] util=9
+09:49:45 vulkan_r2_end load=[2725@3% 2911@4% 5139@1% ] util=9
+09:49:45 torch_r3_start load=[2725@3% 2911@4% 5139@1% ] util=15
+09:49:52 torch_r3_end load=[2911@5% 5139@4% ] util=9
+09:49:52 cuda_r3_start load=[2911@5% 5139@4% ] util=15
+09:49:58 cuda_r3_end load=[2911@4% 5139@3% ] util=13
+09:49:58 vulkan_r3_start load=[2911@4% 5139@3% ] util=13
+09:50:04 vulkan_r3_end load=[2911@6% 5139@2% ] util=14

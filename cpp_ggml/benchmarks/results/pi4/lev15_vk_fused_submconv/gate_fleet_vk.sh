@@ -1,0 +1,96 @@
+#!/usr/bin/env bash
+# (arch x quant x backend) parity gate matrix against fixed torch f32 refs.
+#
+# Usage:
+#   scripts/e2e_gate_matrix.sh                # full matrix
+#   scripts/e2e_gate_matrix.sh pi3 f16 q8_0   # arch/quant filter
+#   MAPGGML_F16ACT=1 scripts/e2e_gate_matrix.sh pi4 "f16 f32 q8_0"
+#     -> pi4 --f16-act encoder-island tier: CUDA+Vulkan (the island is a
+#        no-op on CPU), cmp uses the f16act-calibrated thresholds
+set -uo pipefail
+cd /home/asher/develop/code/dl/map-anything-ggml/cpp_ggml
+export MAPGGML_F16ACT=${MAPGGML_F16ACT:-0}
+
+S=2   # every supported family gates at S=2 (dust3r is pair-wise)
+OUT=/tmp/gate_matrix/out
+mkdir -p /tmp/gate_matrix
+
+declare -A GGUF=(
+  [vggt_omega_q6_K]=models/gguf/vggt-omega-1b-512-q6_K.gguf
+  [vggt_omega_f16]=models/gguf/vggt-omega-1b-512-f16.gguf
+  [vggt_omega_f32]=models/gguf/vggt-omega-1b-512-f32.gguf
+  [vggt_omega_q8_0]=models/gguf/vggt-omega-1b-512-q8_0.gguf
+  [pi3_f16]=models/gguf/pi3-f16.gguf
+  [pi3_f32]=models/gguf/pi3-f32.gguf
+  [pi3_q8_0]=models/gguf/pi3-q8_0.gguf
+  [pi3_q5_K]=models/gguf/pi3-q5_K.gguf
+  [pi3x_f16]=models/gguf/pi3x-f16.gguf
+  [pi3x_f32]=models/gguf/pi3x-f32.gguf
+  [pi3x_q8_0]=models/gguf/pi3x-q8_0.gguf
+  [pi3x_q6_K]=models/gguf/pi3x-q6_K.gguf
+  [mapanything_f16]=models/gguf/mapanything-f16.gguf
+  [mapanything_q8_0]=models/gguf/mapanything-q8_0.gguf
+  [mapanything_q6_K]=models/gguf/mapanything-q6_K.gguf
+  [vggt_f16]=models/gguf/vggt-1b-f16.gguf
+  [vggt_f32]=models/gguf/vggt-1b-f32.gguf
+  [vggt_q8_0]=models/gguf/vggt-1b-q8_0.gguf
+  [vggt_q5_K]=models/gguf/vggt-1b-q5_K.gguf
+  [dust3r_f16]=models/gguf/dust3r-f16.gguf
+  [dust3r_f32]=models/gguf/dust3r-f32.gguf
+  [dust3r_q8_0]=models/gguf/dust3r-q8_0.gguf
+  [dust3r_q6_K]=models/gguf/dust3r-q6_K.gguf
+  [pi4_f16]=models/gguf/pi4-f16.gguf
+  [pi4_f32]=models/gguf/pi4-f32.gguf
+  [pi4_q8_0]=models/gguf/pi4-q8_0.gguf
+  # pi4_q6_K deliberately ABSENT: its metric-scale rel reaches 0.12 and
+  # pose_raw med 0.086 (5-13x the f32 floor) — the pi4 K tier stops at q8_0
+  # (models/gguf/pi4-q6_K.gguf still exists for analysis).
+)
+# dust3r runs at 512x512 (patch 16, pair-wise); pi4 at 512 (patch 16, +1
+# base rope is resolution-agnostic); the N-view families at 518 (patch 14).
+# The cmp refs default to each arch's historical cache path.
+declare -A RES=([dust3r]=512 [vggt_omega]=512 [pi4]=512)
+# per-arch torch-ref override: the reference dump must come from the SAME
+# frames the matrix runs — pi4's matrix frames are the kart.mp4 extract
+# (/tmp/frames512.bin), NOT the launcher's teaser frames (cmp defaults to
+# /tmp/mapggml/ref/pi4 which holds the launcher's teaser-frame ref).
+# pi4_kart_trk = the bf16-autocast spy WITH tracking (geometry dumps are
+# ref-vs-ref identical to pi4_kart within med 1e-4; it adds tracks_2d/
+# trk_visibility/trk_conf/dynamic_mask/tracks_3d for the p2s8 gate)
+declare -A REFS=([pi4]=/tmp/mapggml/ref/pi4_kart_trk)
+ARCHS=(${1:-vggt_omega pi3 pi3x mapanything vggt dust3r pi4})
+QUANTS=(${2:-f16 f32 q8_0 q6_K})
+BUILDS=(build-vulkan)
+# the f16-act island only engages on CUDA/Vulkan — gating CPU
+# would silently re-test the default path under f16act thresholds
+[[ "$MAPGGML_F16ACT" == "1" ]] && BUILDS=(build-cuda build-vulkan)
+
+fails=0; total=0
+for arch in "${ARCHS[@]}"; do
+  for q in "${QUANTS[@]}"; do
+    gguf="${GGUF[${arch}_${q}]-}"
+    [[ -z "$gguf" || ! -f "$gguf" ]] && continue
+    for build in "${BUILDS[@]}"; do
+      [[ -x "$build/bin/vggt-cli" ]] || continue
+      total=$((total + 1))
+      echo "== $arch $q $build =="
+      res="${RES[$arch]:-518}"
+      frames=/tmp/frames${res}.bin
+      extra=(); [[ "$arch" == "pi4" ]] && extra+=(--tracking)
+      [[ "$MAPGGML_F16ACT" == "1" && "$arch" == "pi4" ]] && extra+=(--f16-act)
+      if ! "$build/bin/vggt-cli" --model "$gguf" --bin "$frames" \
+           --H "$res" --W "$res" --S "$S" "${extra[@]}" \
+           --out-prefix "$OUT" >/dev/null 2>&1; then
+        echo "  CLI FAILED"
+        fails=$((fails + 1)); continue
+      fi
+      if ! python3 scripts/cmp_gate_matrix.py "$arch" "$OUT" "$q" \
+           "${REFS[$arch]:-}"; then
+        fails=$((fails + 1))
+      fi
+    done
+  done
+done
+echo "=================================="
+echo "MATRIX: $((total - fails))/$total PASS, $fails FAIL"
+exit $((fails > 0))

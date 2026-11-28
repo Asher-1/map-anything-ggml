@@ -1,0 +1,48 @@
+== run-order independence, f16, dg ON/OFF, run 1 vs run 5 (md5)
+cuda on depth r1=c1e82d9a r5=c1e82d9a SAME
+cuda on conf r1=9e336a74 r5=9e336a74 SAME
+cuda on local_points r1=80399b65 r5=80399b65 SAME
+cuda on points r1=a20338a9 r5=a20338a9 SAME
+cuda off depth r1=98d898d4 r5=98d898d4 SAME
+cuda off conf r1=a8241be1 r5=a8241be1 SAME
+cuda off local_points r1=1ebecfa5 r5=1ebecfa5 SAME
+cuda off points r1=621d28cb r5=621d28cb SAME
+vulkan on depth r1=b3b26cb0 r5=b3b26cb0 SAME
+vulkan on conf r1=385c8e8c r5=385c8e8c SAME
+vulkan on local_points r1=d3d13779 r5=d3d13779 SAME
+vulkan on points r1=ee200ed1 r5=ee200ed1 SAME
+vulkan off depth r1=60f2aec1 r5=60f2aec1 SAME
+vulkan off conf r1=0dc0a3c3 r5=0dc0a3c3 SAME
+vulkan off local_points r1=42eefc74 r5=42eefc74 SAME
+vulkan off points r1=9447909c r5=9447909c SAME
+== alias-leaf fix: f16 dg ON before (dump3) vs after (dump4), CUDA+Vulkan, 6 files each
+cuda depth pre=c1e82d9a post=c1e82d9a
+cuda conf pre=9e336a74 post=9e336a74
+cuda local_points pre=80399b65 post=80399b65
+cuda points pre=a20338a9 post=a20338a9
+cuda pose pre=7af97bf1 post=7af97bf1
+cuda scale pre=b0f8ac96 post=b0f8ac96
+vulkan depth pre=b3b26cb0 post=b3b26cb0
+vulkan conf pre=385c8e8c post=385c8e8c
+vulkan local_points pre=d3d13779 post=d3d13779
+vulkan points pre=ee200ed1 post=ee200ed1
+vulkan pose pre=b8b7d3c1 post=b8b7d3c1
+vulkan scale pre=49c374bf post=49c374bf
+== CPU f32 dg ON after the fix vs pre-fix CPU output
+cpu f32 depth SAME
+cpu f32 conf SAME
+cpu f32 local_points SAME
+cpu f32 points SAME
+cpu f32 pose SAME
+cpu f32 scale SAME
+== dg ON vs OFF and the cross-backend noise floor (depth / conf), final build
+-- f16
+CUDA off vs VK off   (dg OFF, cross-backend) depth: med|d| 8.44e-02  med rel 3.6e-03  p99 rel 2.8e-02  pixels rel>1e-2 10.12%  rel>5e-2 62
+CUDA on  vs VK on    (dg ON,  cross-backend) depth: med|d| 8.50e-02  med rel 3.6e-03  p99 rel 2.1e-02  pixels rel>1e-2 8.91%  rel>5e-2 0
+CUDA   off vs on       (same backend, dg)     depth: med|d| 1.75e-02  med rel 7.7e-04  p99 rel 1.8e-02  pixels rel>1e-2 4.39%  rel>5e-2 0 | conf: maxabs 5.96e-08  mean|d| 4.45e-09
+VULKAN off vs on       (same backend, dg)     depth: med|d| 1.59e-02  med rel 7.0e-04  p99 rel 1.6e-02  pixels rel>1e-2 3.08%  rel>5e-2 0 | conf: maxabs 5.96e-08  mean|d| 4.44e-09
+-- f32
+CUDA off vs VK off   (dg OFF, cross-backend) depth: med|d| 3.06e-01  med rel 1.3e-02  p99 rel 2.8e-02  pixels rel>1e-2 88.78%  rel>5e-2 44
+CUDA on  vs VK on    (dg ON,  cross-backend) depth: med|d| 3.08e-01  med rel 1.3e-02  p99 rel 3.0e-02  pixels rel>1e-2 88.85%  rel>5e-2 435
+CUDA   off vs on       (same backend, dg)     depth: med|d| 6.34e-03  med rel 2.8e-04  p99 rel 1.3e-02  pixels rel>1e-2 1.85%  rel>5e-2 0 | conf: maxabs 5.96e-08  mean|d| 4.29e-09
+VULKAN off vs on       (same backend, dg)     depth: med|d| 5.92e-03  med rel 2.6e-04  p99 rel 1.0e-02  pixels rel>1e-2 1.08%  rel>5e-2 0 | conf: maxabs 5.96e-08  mean|d| 4.29e-09

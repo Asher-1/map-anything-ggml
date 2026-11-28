@@ -1,0 +1,15 @@
+-- vk round 1
+ctrl  p50  191.2  s1  56.2  s2  43.0  s3  75.9  glue  16.0
+zc    p50  187.4  s1  56.1  s2  41.7  s3  76.5  glue  13.0
+omp   p50  187.4  s1  55.1  s2  43.2  s3  76.7  glue  12.4
+both  p50  183.1  s1  55.9  s2  41.7  s3  74.7  glue  10.9
+-- vk round 2
+ctrl  p50  192.2  s1  56.2  s2  43.2  s3  73.5  glue  19.3
+zc    p50  187.3  s1  56.1  s2  43.2  s3  75.5  glue  12.6
+omp   p50  187.3  s1  55.9  s2  42.0  s3  76.2  glue  13.2
+both  p50  183.4  s1  56.2  s2  42.1  s3  76.9  glue   8.2
+-- vk round 3
+ctrl  p50  191.0  s1  56.3  s2  43.5  s3  76.8  glue  14.4
+zc    p50  187.2  s1  56.3  s2  41.7  s3  76.8  glue  12.4
+omp   p50  187.6  s1  55.9  s2  42.5  s3  76.9  glue  12.3
+both  p50  183.6  s1  56.1  s2  41.8  s3  76.8  glue   8.8

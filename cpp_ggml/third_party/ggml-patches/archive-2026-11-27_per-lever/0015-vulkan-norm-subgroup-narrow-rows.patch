@@ -1,0 +1,214 @@
+diff --git a/src/ggml-vulkan/ggml-vulkan.cpp b/src/ggml-vulkan/ggml-vulkan.cpp
+index 2e2e142..7740c8e 100644
+--- a/src/ggml-vulkan/ggml-vulkan.cpp
++++ b/src/ggml-vulkan/ggml-vulkan.cpp
+@@ -892,6 +892,7 @@ struct vk_device_struct {
+     bool subgroup_basic;
+     bool subgroup_arithmetic;
+     bool subgroup_shuffle;
++    bool subgroup_shuffle_relative;  // patch 0015: subgroupShuffleDown (norm_subgroup)
+     bool subgroup_ballot;
+     bool subgroup_clustered;
+     bool subgroup_vote;
+@@ -1042,6 +1043,8 @@ struct vk_device_struct {
+     vk_pipeline pipeline_set_rows_i64[2][GGML_TYPE_COUNT];
+     vk_pipeline pipeline_norm_f32;
+     vk_pipeline pipeline_norm_f16;   // patch 0006: f16 in/out, f32 accumulation
++    vk_pipeline pipeline_norm_subgroup_f32;  // patch 0015: subgroup-per-row narrow-row norm
++    vk_pipeline pipeline_norm_subgroup_f16;
+     vk_pipeline pipeline_group_norm_f32;
+     vk_pipeline pipeline_rms_norm_f32;
+     vk_pipeline pipeline_rms_norm_mul_f32;
+@@ -5818,6 +5821,12 @@ static void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
+ 
+     ggml_vk_create_pipeline(device, device->pipeline_norm_f32, "norm_f32", norm_f32_len, norm_f32_data, "main", 2, sizeof(vk_op_unary_push_constants), {1, 1, 1}, {}, 1);
+     ggml_vk_create_pipeline(device, device->pipeline_norm_f16, "norm_f16", norm_f16_len, norm_f16_data, "main", 2, sizeof(vk_op_unary_push_constants), {1, 1, 1}, {}, 1);
++    // patch 0015: one subgroup per row; wg_denoms[0] = subgroups per 512-thread workgroup
++    if (device->subgroup_arithmetic && device->subgroup_shuffle && device->subgroup_shuffle_relative) {
++        const uint32_t sg_per_wg = 512 / device->subgroup_size;
++        ggml_vk_create_pipeline(device, device->pipeline_norm_subgroup_f32, "norm_subgroup_f32", norm_subgroup_f32_len, norm_subgroup_f32_data, "main", 2, sizeof(vk_op_unary_push_constants), {sg_per_wg, 1, 1}, {}, 1);
++        ggml_vk_create_pipeline(device, device->pipeline_norm_subgroup_f16, "norm_subgroup_f16", norm_subgroup_f16_len, norm_subgroup_f16_data, "main", 2, sizeof(vk_op_unary_push_constants), {sg_per_wg, 1, 1}, {}, 1);
++    }
+     ggml_vk_create_pipeline(device, device->pipeline_group_norm_f32, "group_norm_f32", group_norm_f32_len, group_norm_f32_data, "main", 2, sizeof(vk_op_push_constants), {1, 1, 1}, {}, 1);
+ 
+     ggml_vk_create_pipeline(device, device->pipeline_rms_norm_f32, "rms_norm_f32", rms_norm_f32_len, rms_norm_f32_data, "main", 4, sizeof(vk_op_binary_push_constants), {1, 1, 1}, {0, 0}, 1, true);
+@@ -6814,6 +6823,9 @@ static vk_device ggml_vk_get_device(size_t idx) {
+             device->subgroup_shuffle = false;
+         }
+ #endif
++        // patch 0015: shuffleDown lives in the separate SHUFFLE_RELATIVE bit
++        device->subgroup_shuffle_relative = (vk11_props.subgroupSupportedStages & vk::ShaderStageFlagBits::eCompute) &&
++                                            (vk11_props.subgroupSupportedOperations & vk::SubgroupFeatureFlagBits::eShuffleRelative);
+         device->subgroup_clustered = (vk11_props.subgroupSupportedStages & vk::ShaderStageFlagBits::eCompute) &&
+                                      (vk11_props.subgroupSupportedOperations & vk::SubgroupFeatureFlagBits::eClustered);
+ 
+@@ -11832,11 +11844,25 @@ static vk_pipeline ggml_vk_op_get_pipeline(ggml_backend_vk_context * ctx, const
+         }
+         return nullptr;
+     case GGML_OP_NORM:
+-        if (src0->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32) {
+-            return ctx->device->pipeline_norm_f32;
+-        }
+-        if (src0->type == GGML_TYPE_F16 && dst->type == GGML_TYPE_F16) {
+-            return ctx->device->pipeline_norm_f16;
++        {
++            // patch 0015: narrow contiguous rows -> subgroup-per-row shader
++            // (norm.comp's workgroup-per-row idles 480/512 lanes at C=32).
++            // BIT-EXACT contract: the shuffleDown halving reproduces norm.comp's
++            // shared-tree association ONLY for ne00 <= 2*subgroup_size (the
++            // per-lane strided loop == the tree's s=sg step); cap at 64 to keep
++            // the scope on the pathological pi4 refiner levels 0/1.
++            // MAPGGML_NO_NORM_SG=1 forces the legacy path (same-binary A/B).
++            static const bool no_norm_sg = getenv("MAPGGML_NO_NORM_SG") != nullptr;
++            const bool sg_ok = !no_norm_sg && ctx->device->subgroup_arithmetic &&
++                ctx->device->subgroup_shuffle && ctx->device->subgroup_shuffle_relative &&
++                src0->ne[0] <= 64 && src0->ne[0] <= 2 * ctx->device->subgroup_size &&
++                ggml_is_contiguous(src0) && ggml_is_contiguous(dst);
++            if (src0->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32) {
++                return sg_ok ? ctx->device->pipeline_norm_subgroup_f32 : ctx->device->pipeline_norm_f32;
++            }
++            if (src0->type == GGML_TYPE_F16 && dst->type == GGML_TYPE_F16) {
++                return sg_ok ? ctx->device->pipeline_norm_subgroup_f16 : ctx->device->pipeline_norm_f16;
++            }
+         }
+         return nullptr;
+     case GGML_OP_GROUP_NORM:
+@@ -12536,6 +12562,14 @@ static void ggml_vk_op_f32(ggml_backend_vk_context * ctx, vk_context& subctx, co
+ 
+     switch (op) {
+     case GGML_OP_NORM:
++        // patch 0015: subgroup variant maps one subgroup per row; the
++        // pipeline's wg_denoms[0] (= subgroups per workgroup) divides nrows
++        if (pipeline == ctx->device->pipeline_norm_subgroup_f32 ||
++            pipeline == ctx->device->pipeline_norm_subgroup_f16) {
++            elements = { (uint32_t)ggml_nrows(src0), 1, 1 };
++            break;
++        }
++        [[fallthrough]];
+     case GGML_OP_RMS_NORM_BACK:
+     case GGML_OP_L2_NORM:
+     case GGML_OP_SOFT_MAX:
+diff --git a/src/ggml-vulkan/vulkan-shaders/norm.comp b/src/ggml-vulkan/vulkan-shaders/norm.comp
+index 792012d..8fa41b8 100644
+--- a/src/ggml-vulkan/vulkan-shaders/norm.comp
++++ b/src/ggml-vulkan/vulkan-shaders/norm.comp
+@@ -8,7 +8,13 @@
+ 
+ layout(local_size_x = BLOCK_SIZE, local_size_y = 1, local_size_z = 1) in;
+ 
+-shared vec2 sum[BLOCK_SIZE];
++// mapggml patch 0015: `precise` pins IEEE semantics (no driver FMA
++// contraction) so the subgroup-per-row variant (norm_subgroup.comp) can be
++// BIT-EXACT with this tree. The NV driver contracts s2 += v*v and
++// var = s2/N - mean*mean context-sensitively; without precise the two
++// shaders disagree by 1 ulp on benign data and catastrophically on
++// large-mean rows (var cancellation). Fleet gates re-run for this change.
++shared precise vec2 sum[BLOCK_SIZE];
+ 
+ void main() {
+     const uint row = gl_WorkGroupID.z * 262144 + gl_WorkGroupID.y * 512 + gl_WorkGroupID.x;
+@@ -34,9 +40,9 @@ void main() {
+         barrier();
+     }
+ 
+-    const float mean = sum[0].x / p.ne00;
+-    const float var = sum[0].y / p.ne00 - mean * mean;
+-    const float inv_std = inversesqrt(var + p.param1);
++    precise float mean = sum[0].x / p.ne00;
++    precise float var = sum[0].y / p.ne00 - mean * mean;
++    precise float inv_std = inversesqrt(var + p.param1);
+ 
+     [[unroll]] for (uint i0 = tid; i0 < p.ne00; i0 += BLOCK_SIZE) {
+         data_d[d_base + i0*p.nb10] = D_TYPE((float(data_a[a_base + i0*p.nb00]) - mean) * inv_std);
+diff --git a/src/ggml-vulkan/vulkan-shaders/norm_subgroup.comp b/src/ggml-vulkan/vulkan-shaders/norm_subgroup.comp
+new file mode 100644
+index 0000000..13a0665
+--- /dev/null
++++ b/src/ggml-vulkan/vulkan-shaders/norm_subgroup.comp
+@@ -0,0 +1,72 @@
++#version 450
++
++// mapggml patch 0015: subgroup-per-row LayerNorm for narrow rows,
++// BIT-EXACT with norm.comp's 512-thread halving tree when ne00 <= 2*sg.
++//
++// LAYOUT (iron rule #4): identical to norm.comp — src0 {ne0=C, nrows},
++// C fastest (element (c,row) at row*C+c). One SUBGROUP per row vs
++// norm.comp's one 512-thread WORKGROUP per row (480/512 lanes idle at
++// C=32, 9 barrier stages, 262144 workgroups at pi4 refiner level 0).
++//
++// Reduction-order identity proof (C <= 2*sg_size, sg = gl_SubgroupSize):
++// norm.comp thread t holds sum_{j} x[t + j*512] (one element when C<=512);
++// its shared tree folds s=256..1. Steps s > C add exact zeros (no-ops);
++// the first real step s = min(256, C/2 rounded...) — for C <= 2*sg the
++// effective pairing is (i, i+sg) [done here in the per-lane strided loop,
++// same left-to-right order] then (i, i+sg/2) .. (i, i+1) [done here as
++// shuffleDown halving, lane 0 accumulates the identical association].
++// Lane 0's sum is broadcast with subgroupShuffle(s, 0) = norm.comp's
++// sum[0] broadcast. mean/var/inv_std/normalize formulas are verbatim.
++// Dispatch: elements = {nrows,1,1}, wg_denoms {512/subgroup_size,1,1}.
++
++#extension GL_KHR_shader_subgroup_shuffle : enable
++#extension GL_KHR_shader_subgroup_shuffle_relative : enable
++#extension GL_KHR_shader_subgroup_basic : enable
++
++#include "types.glsl"
++#include "generic_unary_head.glsl"
++
++#define BLOCK_SIZE 512
++
++layout(local_size_x = BLOCK_SIZE, local_size_y = 1, local_size_z = 1) in;
++
++void main() {
++    const uint sg_size = gl_SubgroupSize;
++    const uint row = gl_WorkGroupID.x * (BLOCK_SIZE / sg_size) + gl_SubgroupID;
++    const uint nrows = p.ne01 * p.ne02 * p.ne03;
++    // row is subgroup-uniform -> the early return is subgroup-uniform too
++    if (row >= nrows) return;
++    const uint lane = gl_SubgroupInvocationID;
++
++    const uint a_base = get_aoffset() + src0_idx(row * p.ne00);
++    const uint d_base = get_doffset() + dst_idx(row * p.ne10);
++
++    // per-lane strided partial: pairs (i, i+sg) exactly like the tree's
++    // s=sg step (left-to-right, starting from +0.0 as norm.comp does).
++    // `precise` is REQUIRED for bit-exactness: the NV driver contracts
++    // s2 += v*v into FMA in this shader but NOT in norm.comp's shared-vec2
++    // loop (contraction is context-sensitive); precise pins IEEE semantics
++    // on both accumulation chains (probe: s2 1-ulp flip at C=64 without it).
++    precise float s = 0.0f, s2 = 0.0f;
++    for (uint i = lane; i < p.ne00; i += sg_size) {
++        const float v = float(data_a[a_base + i*p.nb00]);
++        s += v;
++        s2 += v * v;
++    }
++    // halving tree, lane 0's association == norm.comp sum[0]
++    for (uint off = sg_size / 2; off >= 1; off >>= 1) {
++        s += subgroupShuffleDown(s, off);
++        s2 += subgroupShuffleDown(s2, off);
++    }
++    s = subgroupShuffle(s, 0);
++    s2 = subgroupShuffle(s2, 0);
++
++    // precise: var = s2/N - mean*mean is an FMA-contraction candidate too
++    precise float mean = s / p.ne00;
++    precise float var = s2 / p.ne00 - mean * mean;
++    precise float inv_std = inversesqrt(var + p.param1);
++
++    for (uint i = lane; i < p.ne00; i += sg_size) {
++        data_d[d_base + i*p.nb10] = D_TYPE((float(data_a[a_base + i*p.nb00]) - mean) * inv_std);
++    }
++}
+diff --git a/src/ggml-vulkan/vulkan-shaders/vulkan-shaders-gen.cpp b/src/ggml-vulkan/vulkan-shaders/vulkan-shaders-gen.cpp
+index 67d481f..252f039 100644
+--- a/src/ggml-vulkan/vulkan-shaders/vulkan-shaders-gen.cpp
++++ b/src/ggml-vulkan/vulkan-shaders/vulkan-shaders-gen.cpp
+@@ -853,6 +853,9 @@ void process_shaders() {
+     // Norms
+     string_to_spv("norm_f32", "norm.comp", merge_maps(base_dict, {{"A_TYPE", "float"}, {"D_TYPE", "float"}}));
+     string_to_spv("norm_f16", "norm.comp", merge_maps(base_dict, {{"A_TYPE", "float16_t"}, {"D_TYPE", "float16_t"}}));
++    // mapggml patch 0015: subgroup-per-row norm for narrow rows (pi4 refiner LN)
++    string_to_spv("norm_subgroup_f32", "norm_subgroup.comp", merge_maps(base_dict, {{"A_TYPE", "float"}, {"D_TYPE", "float"}}));
++    string_to_spv("norm_subgroup_f16", "norm_subgroup.comp", merge_maps(base_dict, {{"A_TYPE", "float16_t"}, {"D_TYPE", "float16_t"}}));
+     string_to_spv("group_norm_f32", "group_norm.comp", merge_maps(base_dict, {{"A_TYPE", "float"}, {"D_TYPE", "float"}}));
+     string_to_spv("rms_norm_f32", "rms_norm.comp", merge_maps(base_dict, {{"A_TYPE", "float"}, {"B_TYPE", "float"}, {"D_TYPE", "float"}}));
+     string_to_spv("rms_norm_mul_add_f32", "rms_norm.comp", merge_maps(base_dict, {{"A_TYPE", "float"}, {"B_TYPE", "float"}, {"D_TYPE", "float"}, {"RMS_NORM_ADD_FUSION", "1"}}));

@@ -1,0 +1,29 @@
+# (arch x quant x backend) parity gate matrix — mapanything q5_K tier
+# (K tier added 2026-11-28 in place of the retired q6_K), run separately
+# after the 57-cell fleet pass; same binary, teaser frames, torch refs and
+# thresholds as gate_matrix_fleet_2026-11-28.log.
+# Command: scripts/e2e_gate_matrix.sh mapanything "q5_K"
+#
+== mapanything q5_K build-cpu ==
+  pose_raw         max 0.09337  med_rel 0.00746  (gate med < 0.06)
+  rays             max 0.00352  med_rel 0.00091  (gate med < 0.06)
+  depth            max 4.03243  med_rel 0.05029  (gate med < 0.06)
+  conf             max 0.01333  med_rel 0.00033  (gate med < 0.06)
+  pts3d            max 3.88082  med_rel 0.04564  (gate med < 0.12)
+  GATE: PASS  [mapanything q5_K]
+== mapanything q5_K build-cuda ==
+  pose_raw         max 0.00791  med_rel 0.00093  (gate med < 0.06)
+  rays             max 0.00155  med_rel 0.00017  (gate med < 0.06)
+  depth            max 2.85636  med_rel 0.02594  (gate med < 0.06)
+  conf             max 0.01501  med_rel 0.00022  (gate med < 0.06)
+  pts3d            max 2.69569  med_rel 0.02522  (gate med < 0.12)
+  GATE: PASS  [mapanything q5_K]
+== mapanything q5_K build-vulkan ==
+  pose_raw         max 0.01448  med_rel 0.00117  (gate med < 0.06)
+  rays             max 0.00270  med_rel 0.00055  (gate med < 0.06)
+  depth            max 3.74349  med_rel 0.04216  (gate med < 0.06)
+  conf             max 0.01156  med_rel 0.00019  (gate med < 0.06)
+  pts3d            max 3.59338  med_rel 0.03957  (gate med < 0.12)
+  GATE: PASS  [mapanything q5_K]
+==================================
+MATRIX: 3/3 PASS, 0 FAIL

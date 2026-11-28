@@ -5,13 +5,17 @@
 # Usage: bash scripts/rerun_eval_matrix.sh [DATA_ROOT]
 #   DATA_ROOT defaults to <repo-root>/data/map-anything-benchmarking and
 #   must contain eth3d/ (WAI scenes) and metadata/ (test scene lists).
+#   ETH3D_DIR / META_DIR override the two directories separately when the
+#   extracted scenes live elsewhere (the zips alone are not enough).
 #   ONLY=name1,name2 restricts to those versions (e.g. ONLY=512_f16,text_torch).
 # Requires PYTHONPATH to expose CUDA torch + mapanything repo root, e.g.
-#   PYTHONPATH=/tmp/torch_cuda_lib:<repo-root> bash scripts/rerun_eval_matrix.sh
+#   env PATH=~/anaconda3/envs/python3.13/bin:$PATH PYTHONPATH=<repo-root> bash scripts/rerun_eval_matrix.sh
 set -e
 cd "$(dirname "$0")/.."
 REPO_ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
 DATA="${1:-$REPO_ROOT/data/map-anything-benchmarking}"
+SCENES="${ETH3D_DIR:-$DATA/eth3d}"
+META="${META_DIR:-$DATA/metadata}"
 CLI=build-cuda/bin/vggt-cli
 
 want() { [[ -z "${ONLY:-}" || ",$ONLY," == *",$1,"* ]]; }
@@ -20,7 +24,7 @@ run() { # name gguf source W H pt
   want "$1" || return 0
   echo "=== $1 ==="
   python3 scripts/eval_cpp_cli.py \
-    --data-root "$DATA/eth3d" --metadata-dir "$DATA/metadata" \
+    --data-root "$SCENES" --metadata-dir "$META" \
     --cli "$CLI" --gguf "models/gguf/$2" --pred-source "$3" \
     --resolution "$4" "$5" --pt "$6" \
     --num-views 2 --max-sets 13 \

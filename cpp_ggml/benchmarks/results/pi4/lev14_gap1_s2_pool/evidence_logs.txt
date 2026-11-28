@@ -1,0 +1,525 @@
+
+===== adversarial.log =====
+ggml_vulkan: Found 1 Vulkan devices:
+ggml_vulkan: 0 = NVIDIA GeForce RTX 4090 (NVIDIA) | uma: 0 | fp16: 1 | bf16: 1 | fp4: 0 | warp size: 32 | shared memory: 49152 | int dot: 1 | matrix cores: NV_coopmat2
+backend: Vulkan0
+  uniform                HxW=64x64 n=4096 zdom=300,150,75,38,19
+    L0->1 n dev=4049 host=4049 members(sum)=4096 mismatch=0 PASS
+    L1->2 n dev=3683 host=3683 members(sum)=4049 mismatch=0 PASS
+    L2->3 n dev=1992 host=1992 members(sum)=3683 mismatch=0 PASS
+    L3->4 n dev=304 host=304 members(sum)=1992 mismatch=0 PASS
+  all-equal              HxW=64x64 n=4096 zdom=1,1,1,1,1
+    L0->1 n dev=1024 host=1024 members(sum)=4096 mismatch=0 PASS
+    L1->2 n dev=256 host=256 members(sum)=1024 mismatch=0 PASS
+    L2->3 n dev=64 host=64 members(sum)=256 mismatch=0 PASS
+    L3->4 n dev=16 host=16 members(sum)=64 mismatch=0 PASS
+  hard-cap               HxW=16x16 n=256 zdom=1024,1024,747,374,187
+    L0->1 n dev=188 host=188 members(sum)=189 mismatch=0 PASS
+    L1->2 n dev=188 host=188 members(sum)=188 mismatch=0 PASS
+    L2->3 n dev=178 host=178 members(sum)=188 mismatch=0 PASS
+    L3->4 n dev=92 host=92 members(sum)=178 mismatch=0 PASS
+  zdomp-bound            HxW=32x32 n=1024 zdom=2,1,1,1,1
+    L0->1 n dev=256 host=256 members(sum)=1024 mismatch=0 PASS
+    L1->2 n dev=64 host=64 members(sum)=256 mismatch=0 PASS
+  multi-z-col            HxW=64x64 n=4096 zdom=502,251,126,63,32
+    L0->1 n dev=2048 host=2048 members(sum)=4096 mismatch=0 PASS
+    L1->2 n dev=512 host=512 members(sum)=2048 mismatch=0 PASS
+  n=4                    HxW=2x2 n=4 zdom=42,21,11,6,3
+    L0->1 n dev=4 host=4 members(sum)=4 mismatch=0 PASS
+  n=254                  HxW=2x127 n=254 zdom=50,25,13,7,4
+    L0->1 n dev=239 host=239 members(sum)=254 mismatch=0 PASS
+  n=256                  HxW=2x128 n=256 zdom=50,25,13,7,4
+    L0->1 n dev=247 host=247 members(sum)=256 mismatch=0 PASS
+  n=258                  HxW=2x129 n=258 zdom=50,25,13,7,4
+    L0->1 n dev=244 host=244 members(sum)=258 mismatch=0 PASS
+  tail-first             HxW=2x129 n=258 zdom=5,3,2,1,1
+    L0->1 n dev=67 host=67 members(sum)=258 mismatch=0 PASS
+  518x518-chain          HxW=518x518 n=268324 zdom=500,250,125,63,32
+    L0->1 n dev=266648 host=266648 members(sum)=268324 mismatch=0 PASS
+    L1->2 n dev=253025 host=253025 members(sum)=266648 mismatch=0 PASS
+    L2->3 n dev=169569 host=169569 members(sum)=253025 mismatch=0 PASS
+    L3->4 n dev=34567 host=34567 members(sum)=169569 mismatch=0 PASS
+  512x512-sparse         HxW=512x512 n=262144 zdom=1024,1024,1000,500,250
+    L0->1 n dev=133809 host=133809 members(sum)=133892 mismatch=0 PASS
+    L1->2 n dev=132877 host=132877 members(sum)=133809 mismatch=0 PASS
+    L2->3 n dev=125715 host=125715 members(sum)=132877 mismatch=0 PASS
+    L3->4 n dev=84062 host=84062 members(sum)=125715 mismatch=0 PASS
+refiner_pool_vk_probe: ALL PASS
+
+===== probe_kart_f16.log =====
+[VKPOOL] N0=262144 zdom01=558,279 IDENTICAL: n dev=113094 host=113094 xyz_bad=0 cnt_bad=0 pidx_bad=0 fnv xyz dev=45561070c7fb5a02 host=45561070c7fb5a02 pidx dev=448f22a77e258417 host=448f22a77e258417 3.577 ms (upload+bins+pool+readback)
+[VKPOOL] N0=262144 zdom01=551,276 IDENTICAL: n dev=108502 host=108502 xyz_bad=0 cnt_bad=0 pidx_bad=0 fnv xyz dev=399ae0937a6518cc host=399ae0937a6518cc pidx dev=5a4deff562c79b8f host=5a4deff562c79b8f 1.417 ms (upload+bins+pool+readback)
+[VKPOOL] N0=262144 zdom01=546,273 IDENTICAL: n dev=107660 host=107660 xyz_bad=0 cnt_bad=0 pidx_bad=0 fnv xyz dev=117e61f9101bdd18 host=117e61f9101bdd18 pidx dev=dc16cad6206b213b host=dc16cad6206b213b 1.410 ms (upload+bins+pool+readback)
+[VKPOOL] N0=262144 zdom01=590,295 IDENTICAL: n dev=113934 host=113934 xyz_bad=0 cnt_bad=0 pidx_bad=0 fnv xyz dev=2e69d357c4032cbc host=2e69d357c4032cbc pidx dev=d12eae4c6cda56d3 host=d12eae4c6cda56d3 1.506 ms (upload+bins+pool+readback)
+[VKPOOL] N0=262144 zdom01=563,282 IDENTICAL: n dev=108359 host=108359 xyz_bad=0 cnt_bad=0 pidx_bad=0 fnv xyz dev=de3bd1ef4fb2351e host=de3bd1ef4fb2351e pidx dev=f907a00be9ec961f host=f907a00be9ec961f 1.424 ms (upload+bins+pool+readback)
+[VKPOOL] N0=262144 zdom01=545,273 IDENTICAL: n dev=107310 host=107310 xyz_bad=0 cnt_bad=0 pidx_bad=0 fnv xyz dev=15966b9eba6d7e2e host=15966b9eba6d7e2e pidx dev=dd9512bba4808a53 host=dd9512bba4808a53 2.174 ms (upload+bins+pool+readback)
+
+===== probe_kart_f32.log =====
+[VKPOOL] N0=262144 zdom01=558,279 IDENTICAL: n dev=113082 host=113082 xyz_bad=0 cnt_bad=0 pidx_bad=0 fnv xyz dev=84aa08ae1c8a09a9 host=84aa08ae1c8a09a9 pidx dev=016b385982d5597f host=016b385982d5597f 3.471 ms (upload+bins+pool+readback)
+[VKPOOL] N0=262144 zdom01=551,276 IDENTICAL: n dev=108173 host=108173 xyz_bad=0 cnt_bad=0 pidx_bad=0 fnv xyz dev=5b7f1f13c6cab280 host=5b7f1f13c6cab280 pidx dev=4c36ed68c9414eb7 host=4c36ed68c9414eb7 1.898 ms (upload+bins+pool+readback)
+[VKPOOL] N0=262144 zdom01=544,272 IDENTICAL: n dev=107580 host=107580 xyz_bad=0 cnt_bad=0 pidx_bad=0 fnv xyz dev=90d85f8a86d97bc2 host=90d85f8a86d97bc2 pidx dev=cb945bf71e45d92b host=cb945bf71e45d92b 1.458 ms (upload+bins+pool+readback)
+[VKPOOL] N0=262144 zdom01=590,295 IDENTICAL: n dev=114097 host=114097 xyz_bad=0 cnt_bad=0 pidx_bad=0 fnv xyz dev=8e6c5f86e50ee8ce host=8e6c5f86e50ee8ce pidx dev=3fe65aac3441c887 host=3fe65aac3441c887 1.534 ms (upload+bins+pool+readback)
+[VKPOOL] N0=262144 zdom01=563,282 IDENTICAL: n dev=108168 host=108168 xyz_bad=0 cnt_bad=0 pidx_bad=0 fnv xyz dev=e913528c2bc9c3ce host=e913528c2bc9c3ce pidx dev=e7855560f167c4db host=e7855560f167c4db 2.210 ms (upload+bins+pool+readback)
+[VKPOOL] N0=262144 zdom01=544,272 IDENTICAL: n dev=107386 host=107386 xyz_bad=0 cnt_bad=0 pidx_bad=0 fnv xyz dev=6985e856f80c88a6 host=6985e856f80c88a6 pidx dev=63cf2ee18e47279f host=63cf2ee18e47279f 1.493 ms (upload+bins+pool+readback)
+
+===== probe_kart_q8_0.log =====
+[VKPOOL] N0=262144 zdom01=563,282 IDENTICAL: n dev=113351 host=113351 xyz_bad=0 cnt_bad=0 pidx_bad=0 fnv xyz dev=7c4fbf9eda0c80bb host=7c4fbf9eda0c80bb pidx dev=db01f80eb861c85b host=db01f80eb861c85b 3.405 ms (upload+bins+pool+readback)
+[VKPOOL] N0=262144 zdom01=557,279 IDENTICAL: n dev=108715 host=108715 xyz_bad=0 cnt_bad=0 pidx_bad=0 fnv xyz dev=dab578fa5d779d25 host=dab578fa5d779d25 pidx dev=c26ebd91ed56ab2f host=c26ebd91ed56ab2f 1.429 ms (upload+bins+pool+readback)
+[VKPOOL] N0=262144 zdom01=551,276 IDENTICAL: n dev=108354 host=108354 xyz_bad=0 cnt_bad=0 pidx_bad=0 fnv xyz dev=6b54f0c8e215cfd8 host=6b54f0c8e215cfd8 pidx dev=b2f2a788f02737d7 host=b2f2a788f02737d7 2.371 ms (upload+bins+pool+readback)
+[VKPOOL] N0=262144 zdom01=590,295 IDENTICAL: n dev=113924 host=113924 xyz_bad=0 cnt_bad=0 pidx_bad=0 fnv xyz dev=1c276f305c49fa63 host=1c276f305c49fa63 pidx dev=73a221e8bd2d7ee7 host=73a221e8bd2d7ee7 1.515 ms (upload+bins+pool+readback)
+[VKPOOL] N0=262144 zdom01=565,283 IDENTICAL: n dev=108454 host=108454 xyz_bad=0 cnt_bad=0 pidx_bad=0 fnv xyz dev=4b94419b5f932de6 host=4b94419b5f932de6 pidx dev=addc861e9033e6d7 host=addc861e9033e6d7 2.249 ms (upload+bins+pool+readback)
+[VKPOOL] N0=262144 zdom01=547,274 IDENTICAL: n dev=107137 host=107137 xyz_bad=0 cnt_bad=0 pidx_bad=0 fnv xyz dev=89ed1c54bce5fd2e host=89ed1c54bce5fd2e pidx dev=94dd3a46a5d1e8bb host=94dd3a46a5d1e8bb 2.202 ms (upload+bins+pool+readback)
+
+===== probe_teaser_f16.log =====
+[VKPOOL] N0=262144 zdom01=211,106 IDENTICAL: n dev=90948 host=90948 xyz_bad=0 cnt_bad=0 pidx_bad=0 fnv xyz dev=7c0f6951e21f1f1a host=7c0f6951e21f1f1a pidx dev=85fa88b397a0b20f host=85fa88b397a0b20f 2.988 ms (upload+bins+pool+readback)
+[VKPOOL] N0=262144 zdom01=206,103 IDENTICAL: n dev=87367 host=87367 xyz_bad=0 cnt_bad=0 pidx_bad=0 fnv xyz dev=1e5f79b3f50d7e6e host=1e5f79b3f50d7e6e pidx dev=2f4a995af9722123 host=2f4a995af9722123 1.178 ms (upload+bins+pool+readback)
+[VKPOOL] N0=262144 zdom01=205,103 IDENTICAL: n dev=86376 host=86376 xyz_bad=0 cnt_bad=0 pidx_bad=0 fnv xyz dev=2879bfd2c69aa4e7 host=2879bfd2c69aa4e7 pidx dev=a896d7136c3eb7e7 host=a896d7136c3eb7e7 1.061 ms (upload+bins+pool+readback)
+[VKPOOL] N0=262144 zdom01=211,106 IDENTICAL: n dev=90948 host=90948 xyz_bad=0 cnt_bad=0 pidx_bad=0 fnv xyz dev=7c0f6951e21f1f1a host=7c0f6951e21f1f1a pidx dev=85fa88b397a0b20f host=85fa88b397a0b20f 1.307 ms (upload+bins+pool+readback)
+[VKPOOL] N0=262144 zdom01=205,103 IDENTICAL: n dev=88668 host=88668 xyz_bad=0 cnt_bad=0 pidx_bad=0 fnv xyz dev=794664b296e32c3a host=794664b296e32c3a pidx dev=97df31ffaeb23637 host=97df31ffaeb23637 1.084 ms (upload+bins+pool+readback)
+[VKPOOL] N0=262144 zdom01=205,103 IDENTICAL: n dev=87126 host=87126 xyz_bad=0 cnt_bad=0 pidx_bad=0 fnv xyz dev=de92fc55db96992e host=de92fc55db96992e pidx dev=f8df9c592d496c3b host=f8df9c592d496c3b 1.049 ms (upload+bins+pool+readback)
+
+===== verify_patch_stack.log =====
+== replay: HEAD + 16 patches (ascending, apply_ggml_patches.sh logic) ==
+  applied: 0001-cuda-conv-transpose-ks-fast-path.patch
+  applied: 0002-cuda-tf32-disable-env-knob.patch
+  applied: 0003-cuda-fused-submconv-custom-op.patch
+  applied: 0004-get-rows-typed-f16-narrow-row-grid-stride.patch
+  applied: 0005-cuda-norm-group-norm-f16.patch
+  applied: 0006-vulkan-norm-f16.patch
+  applied: 0008-vulkan-group-norm-f16.patch
+  applied: 0009-cuda-refiner-gpu-index-build.patch
+  applied: 0010-cuda-submconv-tensor-core-fused.patch
+  applied: 0011-cuda-gn-multiblock-f16-im2col-f16-src.patch
+  applied: 0012-vulkan-get-rows-vec-narrow-row.patch
+  applied: 0013-vulkan-im2col-f16-src.patch
+  applied: 0014-vulkan-refiner-conv0-device-idx.patch
+  applied: 0015-vulkan-norm-subgroup-narrow-rows.patch
+  applied: 0016-vulkan-refiner-bins-device.patch
+  applied: 0017-vulkan-refiner-pool-device.patch
+== replay vs live worktree ==
+  byte-identical
+== reverse-apply (descending) ==
+  back to pristine HEAD
+RESULT: PASS
+
+===== gate_kart.log =====
+== pi4 f16 build-cpu ==
+  pose16           max 0.02987  med_rel 0.00459  (gate med < 0.053)
+  local_points     max 1.41866  med_rel 0.00755  (gate med < 0.047)
+  conf             max 0.01652  med_rel 0.00293  (gate med < 0.009)
+  points           max 1.39447  med_rel 0.04465  (gate med < 0.49)
+  scale            torch 4.978844  cpp 4.933733  rel 0.00906
+  tracks_2d        max 70.37851  mean 1.300984  (gate mean < 3.6, max < 125)
+  visibility       max 0.11523  mean 0.005722  (gate mean < 0.015, max < 0.3)
+  track_conf       max 0.11778  mean 0.004526  (gate mean < 0.012, max < 0.3)
+  dynamic_mask     max 0.10681  mean 0.002763  (gate mean < 0.01, max < 0.2)
+  tracks_3d        max 1.75058  mean 0.061652  (gate mean < 0.15, max < 2.6)
+  tracks_3d NaN    agree 0.999380  (gate > 0.996)
+  GATE: PASS  [pi4 f16]
+== pi4 f16 build-cuda ==
+  pose16           max 0.10289  med_rel 0.01455  (gate med < 0.053)
+  local_points     max 2.68606  med_rel 0.01226  (gate med < 0.047)
+  conf             max 0.01552  med_rel 0.00236  (gate med < 0.009)
+  points           max 2.65702  med_rel 0.09487  (gate med < 0.49)
+  scale            torch 4.978844  cpp 4.885752  rel 0.01870
+  tracks_2d        max 82.92029  mean 3.201158  (gate mean < 3.6, max < 125)
+  visibility       max 0.23171  mean 0.014339  (gate mean < 0.015, max < 0.3)
+  track_conf       max 0.22041  mean 0.009673  (gate mean < 0.012, max < 0.3)
+  dynamic_mask     max 0.13158  mean 0.003285  (gate mean < 0.01, max < 0.2)
+  tracks_3d        max 2.39600  mean 0.123047  (gate mean < 0.15, max < 2.6)
+  tracks_3d NaN    agree 0.998568  (gate > 0.996)
+  GATE: PASS  [pi4 f16]
+== pi4 f16 build-vulkan ==
+  pose16           max 0.04444  med_rel 0.00648  (gate med < 0.053)
+  local_points     max 1.73851  med_rel 0.00918  (gate med < 0.047)
+  conf             max 0.02286  med_rel 0.00433  (gate med < 0.009)
+  points           max 1.72150  med_rel 0.05357  (gate med < 0.49)
+  scale            torch 4.978844  cpp 4.968903  rel 0.00200
+  tracks_2d        max 78.78900  mean 2.360348  (gate mean < 3.6, max < 125)
+  visibility       max 0.20576  mean 0.010037  (gate mean < 0.015, max < 0.3)
+  track_conf       max 0.20799  mean 0.007651  (gate mean < 0.012, max < 0.3)
+  dynamic_mask     max 0.11998  mean 0.003414  (gate mean < 0.01, max < 0.2)
+  tracks_3d        max 1.77881  mean 0.081306  (gate mean < 0.15, max < 2.6)
+  tracks_3d NaN    agree 0.998735  (gate > 0.996)
+  GATE: PASS  [pi4 f16]
+== pi4 f32 build-cpu ==
+  pose16           max 0.02908  med_rel 0.00443  (gate med < 0.053)
+  local_points     max 1.19841  med_rel 0.00748  (gate med < 0.047)
+  conf             max 0.01652  med_rel 0.00292  (gate med < 0.009)
+  points           max 1.16885  med_rel 0.04056  (gate med < 0.49)
+  scale            torch 4.978844  cpp 4.932161  rel 0.00938
+  tracks_2d        max 70.73123  mean 1.278957  (gate mean < 3.6, max < 125)
+  visibility       max 0.11503  mean 0.005669  (gate mean < 0.015, max < 0.3)
+  track_conf       max 0.11654  mean 0.004490  (gate mean < 0.012, max < 0.3)
+  dynamic_mask     max 0.10673  mean 0.002772  (gate mean < 0.01, max < 0.2)
+  tracks_3d        max 1.74553  mean 0.056437  (gate mean < 0.15, max < 2.6)
+  tracks_3d NaN    agree 0.999359  (gate > 0.996)
+  GATE: PASS  [pi4 f32]
+== pi4 f32 build-cuda ==
+  pose16           max 0.01985  med_rel 0.00354  (gate med < 0.053)
+  local_points     max 2.17562  med_rel 0.00909  (gate med < 0.047)
+  conf             max 0.01695  med_rel 0.00314  (gate med < 0.009)
+  points           max 2.30731  med_rel 0.05608  (gate med < 0.49)
+  scale            torch 4.978844  cpp 4.976784  rel 0.00041
+  tracks_2d        max 77.56885  mean 1.426906  (gate mean < 3.6, max < 125)
+  visibility       max 0.12203  mean 0.006266  (gate mean < 0.015, max < 0.3)
+  track_conf       max 0.13310  mean 0.004784  (gate mean < 0.012, max < 0.3)
+  dynamic_mask     max 0.10685  mean 0.002588  (gate mean < 0.01, max < 0.2)
+  tracks_3d        max 2.21475  mean 0.075686  (gate mean < 0.15, max < 2.6)
+  tracks_3d NaN    agree 0.999361  (gate > 0.996)
+  GATE: PASS  [pi4 f32]
+== pi4 f32 build-vulkan ==
+  pose16           max 0.04282  med_rel 0.00638  (gate med < 0.053)
+  local_points     max 2.55184  med_rel 0.00933  (gate med < 0.047)
+  conf             max 0.02358  med_rel 0.00450  (gate med < 0.009)
+  points           max 2.55157  med_rel 0.05921  (gate med < 0.49)
+  scale            torch 4.978844  cpp 4.967332  rel 0.00231
+  tracks_2d        max 83.09250  mean 2.410964  (gate mean < 3.6, max < 125)
+  visibility       max 0.20350  mean 0.010224  (gate mean < 0.015, max < 0.3)
+  track_conf       max 0.22308  mean 0.007689  (gate mean < 0.012, max < 0.3)
+  dynamic_mask     max 0.12063  mean 0.003380  (gate mean < 0.01, max < 0.2)
+  tracks_3d        max 1.82017  mean 0.088246  (gate mean < 0.15, max < 2.6)
+  tracks_3d NaN    agree 0.998688  (gate > 0.996)
+  GATE: PASS  [pi4 f32]
+== pi4 q8_0 build-cpu ==
+  pose16           max 0.08777  med_rel 0.01287  (gate med < 0.053)
+  local_points     max 0.77115  med_rel 0.00936  (gate med < 0.047)
+  conf             max 0.01343  med_rel 0.00217  (gate med < 0.009)
+  points           max 0.73929  med_rel 0.08014  (gate med < 0.49)
+  scale            torch 4.978844  cpp 5.056318  rel 0.01556
+  tracks_2d        max 63.90262  mean 1.315699  (gate mean < 3.6, max < 125)
+  visibility       max 0.16070  mean 0.006056  (gate mean < 0.015, max < 0.3)
+  track_conf       max 0.19033  mean 0.004919  (gate mean < 0.012, max < 0.3)
+  dynamic_mask     max 0.10165  mean 0.004525  (gate mean < 0.01, max < 0.2)
+  tracks_3d        max 1.33767  mean 0.085746  (gate mean < 0.15, max < 2.6)
+  tracks_3d NaN    agree 0.997517  (gate > 0.996)
+  GATE: PASS  [pi4 q8_0]
+== pi4 q8_0 build-cuda ==
+  pose16           max 0.01063  med_rel 0.00216  (gate med < 0.053)
+  local_points     max 0.64877  med_rel 0.01110  (gate med < 0.047)
+  conf             max 0.01667  med_rel 0.00366  (gate med < 0.009)
+  points           max 0.68484  med_rel 0.05013  (gate med < 0.49)
+  scale            torch 4.978844  cpp 5.012791  rel 0.00682
+  tracks_2d        max 72.16019  mean 1.641593  (gate mean < 3.6, max < 125)
+  visibility       max 0.17584  mean 0.008161  (gate mean < 0.015, max < 0.3)
+  track_conf       max 0.18111  mean 0.005685  (gate mean < 0.012, max < 0.3)
+  dynamic_mask     max 0.11638  mean 0.004100  (gate mean < 0.01, max < 0.2)
+  tracks_3d        max 1.81541  mean 0.068939  (gate mean < 0.15, max < 2.6)
+  tracks_3d NaN    agree 0.998991  (gate > 0.996)
+  GATE: PASS  [pi4 q8_0]
+== pi4 q8_0 build-vulkan ==
+  pose16           max 0.06762  med_rel 0.00802  (gate med < 0.053)
+  local_points     max 0.86640  med_rel 0.02477  (gate med < 0.047)
+  conf             max 0.02638  med_rel 0.00616  (gate med < 0.009)
+  points           max 0.82488  med_rel 0.07804  (gate med < 0.49)
+  scale            torch 4.978844  cpp 5.127211  rel 0.02980
+  tracks_2d        max 63.53912  mean 1.871910  (gate mean < 3.6, max < 125)
+  visibility       max 0.18575  mean 0.007390  (gate mean < 0.015, max < 0.3)
+  track_conf       max 0.13989  mean 0.005699  (gate mean < 0.012, max < 0.3)
+  dynamic_mask     max 0.11871  mean 0.006090  (gate mean < 0.01, max < 0.2)
+  tracks_3d        max 1.79881  mean 0.093732  (gate mean < 0.15, max < 2.6)
+  tracks_3d NaN    agree 0.999376  (gate > 0.996)
+  GATE: PASS  [pi4 q8_0]
+==================================
+MATRIX: 9/9 PASS, 0 FAIL
+
+===== gate_kart_f16act.log =====
+== pi4 f16 build-cuda ==
+  pose16           max 0.10289  med_rel 0.01455  (gate med < 0.058)
+  local_points     max 2.61087  med_rel 0.01127  (gate med < 0.047)
+  conf             max 0.01552  med_rel 0.00236  (gate med < 0.009)
+  points           max 2.57165  med_rel 0.08471  (gate med < 0.49)
+  scale            torch 4.978844  cpp 4.885752  rel 0.01870
+  tracks_2d        max 82.97098  mean 3.197205  (gate mean < 4.3, max < 125)
+  visibility       max 0.23260  mean 0.014355  (gate mean < 0.02, max < 0.33)
+  track_conf       max 0.22063  mean 0.009685  (gate mean < 0.014, max < 0.31)
+  dynamic_mask     max 0.13158  mean 0.003285  (gate mean < 0.01, max < 0.2)
+  tracks_3d        max 1.75968  mean 0.113620  (gate mean < 0.16, max < 2.6)
+  tracks_3d NaN    agree 0.998569  (gate > 0.996)
+  GATE: PASS  [pi4 f16]
+== pi4 f16 build-vulkan ==
+  pose16           max 0.13329  med_rel 0.01971  (gate med < 0.058)
+  local_points     max 1.87644  med_rel 0.01479  (gate med < 0.047)
+  conf             max 0.02268  med_rel 0.00332  (gate med < 0.009)
+  points           max 1.79749  med_rel 0.11179  (gate med < 0.49)
+  scale            torch 4.978844  cpp 4.849277  rel 0.02602
+  tracks_2d        max 110.79739  mean 4.249708  (gate mean < 4.3, max < 125)
+  visibility       max 0.26166  mean 0.017507  (gate mean < 0.02, max < 0.33)
+  track_conf       max 0.25731  mean 0.011587  (gate mean < 0.014, max < 0.31)
+  dynamic_mask     max 0.14594  mean 0.004195  (gate mean < 0.01, max < 0.2)
+  tracks_3d        max 1.76905  mean 0.149169  (gate mean < 0.16, max < 2.6)
+  tracks_3d NaN    agree 0.998184  (gate > 0.996)
+  GATE: PASS  [pi4 f16]
+== pi4 f32 build-cuda ==
+  pose16           max 0.09533  med_rel 0.01337  (gate med < 0.058)
+  local_points     max 1.82067  med_rel 0.01288  (gate med < 0.047)
+  conf             max 0.01417  med_rel 0.00218  (gate med < 0.009)
+  points           max 1.75441  med_rel 0.07249  (gate med < 0.49)
+  scale            torch 4.978844  cpp 4.875072  rel 0.02084
+  tracks_2d        max 76.66071  mean 2.687818  (gate mean < 4.3, max < 125)
+  visibility       max 0.23076  mean 0.012208  (gate mean < 0.02, max < 0.33)
+  track_conf       max 0.19771  mean 0.008386  (gate mean < 0.014, max < 0.31)
+  dynamic_mask     max 0.12598  mean 0.002929  (gate mean < 0.01, max < 0.2)
+  tracks_3d        max 1.76835  mean 0.100326  (gate mean < 0.16, max < 2.6)
+  tracks_3d NaN    agree 0.998688  (gate > 0.996)
+  GATE: PASS  [pi4 f32]
+== pi4 f32 build-vulkan ==
+  pose16           max 0.12733  med_rel 0.01819  (gate med < 0.058)
+  local_points     max 2.44501  med_rel 0.01441  (gate med < 0.047)
+  conf             max 0.02008  med_rel 0.00305  (gate med < 0.009)
+  points           max 2.36656  med_rel 0.09974  (gate med < 0.49)
+  scale            torch 4.978844  cpp 4.856614  rel 0.02455
+  tracks_2d        max 100.77275  mean 3.682612  (gate mean < 4.3, max < 125)
+  visibility       max 0.23914  mean 0.015567  (gate mean < 0.02, max < 0.33)
+  track_conf       max 0.23456  mean 0.010412  (gate mean < 0.014, max < 0.31)
+  dynamic_mask     max 0.13616  mean 0.003580  (gate mean < 0.01, max < 0.2)
+  tracks_3d        max 1.76686  mean 0.132006  (gate mean < 0.16, max < 2.6)
+  tracks_3d NaN    agree 0.998289  (gate > 0.996)
+  GATE: PASS  [pi4 f32]
+== pi4 q8_0 build-cuda ==
+  pose16           max 0.01063  med_rel 0.00216  (gate med < 0.058)
+  local_points     max 0.66727  med_rel 0.01045  (gate med < 0.047)
+  conf             max 0.01667  med_rel 0.00366  (gate med < 0.009)
+  points           max 0.77542  med_rel 0.04896  (gate med < 0.49)
+  scale            torch 4.978844  cpp 5.012791  rel 0.00682
+  tracks_2d        max 72.94778  mean 1.644114  (gate mean < 4.3, max < 125)
+  visibility       max 0.17583  mean 0.008155  (gate mean < 0.02, max < 0.33)
+  track_conf       max 0.18378  mean 0.005674  (gate mean < 0.014, max < 0.31)
+  dynamic_mask     max 0.11638  mean 0.004100  (gate mean < 0.01, max < 0.2)
+  tracks_3d        max 1.81288  mean 0.070958  (gate mean < 0.16, max < 2.6)
+  tracks_3d NaN    agree 0.998985  (gate > 0.996)
+  GATE: PASS  [pi4 q8_0]
+== pi4 q8_0 build-vulkan ==
+  pose16           max 0.01842  med_rel 0.00353  (gate med < 0.058)
+  local_points     max 1.97447  med_rel 0.01646  (gate med < 0.047)
+  conf             max 0.01791  med_rel 0.00378  (gate med < 0.009)
+  points           max 2.02162  med_rel 0.06046  (gate med < 0.49)
+  scale            torch 4.978844  cpp 5.046353  rel 0.01356
+  tracks_2d        max 94.93195  mean 2.055352  (gate mean < 4.3, max < 125)
+  visibility       max 0.19188  mean 0.009721  (gate mean < 0.02, max < 0.33)
+  track_conf       max 0.19474  mean 0.007320  (gate mean < 0.014, max < 0.31)
+  dynamic_mask     max 0.12322  mean 0.004622  (gate mean < 0.01, max < 0.2)
+  tracks_3d        max 1.84333  mean 0.081904  (gate mean < 0.16, max < 2.6)
+  tracks_3d NaN    agree 0.999111  (gate > 0.996)
+  GATE: PASS  [pi4 q8_0]
+==================================
+MATRIX: 6/6 PASS, 0 FAIL
+
+===== gate_teaser.log =====
+== pi4 f16 build-cpu (teaser) ==
+  pose16           max 0.13736  med_rel 0.02196  (gate med < 0.053)
+  local_points     max 3.96088  med_rel 0.01119  (gate med < 0.047)
+  conf             max 0.00528  med_rel 0.00111  (gate med < 0.009)
+  points           max 3.98777  med_rel 0.18467  (gate med < 0.49)
+  scale            torch 17.608130  cpp 17.489929  rel 0.00671
+  GATE: PASS  [pi4 f16]
+== pi4 f16 build-cuda (teaser) ==
+  pose16           max 0.09683  med_rel 0.01571  (gate med < 0.053)
+  local_points     max 3.53219  med_rel 0.01044  (gate med < 0.047)
+  conf             max 0.00794  med_rel 0.00151  (gate med < 0.009)
+  points           max 3.61179  med_rel 0.21470  (gate med < 0.49)
+  scale            torch 17.608130  cpp 17.640839  rel 0.00186
+  GATE: PASS  [pi4 f16]
+== pi4 f16 build-vulkan (teaser) ==
+  pose16           max 0.04114  med_rel 0.00588  (gate med < 0.053)
+  local_points     max 3.41820  med_rel 0.01080  (gate med < 0.047)
+  conf             max 0.00622  med_rel 0.00117  (gate med < 0.009)
+  points           max 3.55381  med_rel 0.19635  (gate med < 0.49)
+  scale            torch 17.608130  cpp 17.743118  rel 0.00767
+  GATE: PASS  [pi4 f16]
+== pi4 f32 build-cpu (teaser) ==
+  pose16           max 0.13706  med_rel 0.02179  (gate med < 0.053)
+  local_points     max 3.89172  med_rel 0.01149  (gate med < 0.047)
+  conf             max 0.00528  med_rel 0.00114  (gate med < 0.009)
+  points           max 3.81978  med_rel 0.19151  (gate med < 0.49)
+  scale            torch 17.608130  cpp 17.488081  rel 0.00682
+  GATE: PASS  [pi4 f32]
+== pi4 f32 build-cuda (teaser) ==
+  pose16           max 0.11578  med_rel 0.01902  (gate med < 0.053)
+  local_points     max 3.95504  med_rel 0.01016  (gate med < 0.047)
+  conf             max 0.00565  med_rel 0.00120  (gate med < 0.009)
+  points           max 3.89875  med_rel 0.18359  (gate med < 0.49)
+  scale            torch 17.608130  cpp 17.542437  rel 0.00373
+  GATE: PASS  [pi4 f32]
+== pi4 f32 build-vulkan (teaser) ==
+  pose16           max 0.04353  med_rel 0.00725  (gate med < 0.053)
+  local_points     max 3.71496  med_rel 0.01139  (gate med < 0.047)
+  conf             max 0.00661  med_rel 0.00119  (gate med < 0.009)
+  points           max 3.83826  med_rel 0.19857  (gate med < 0.49)
+  scale            torch 17.608130  cpp 17.770796  rel 0.00924
+  GATE: PASS  [pi4 f32]
+== pi4 q8_0 build-cpu (teaser) ==
+  pose16           max 0.15586  med_rel 0.02523  (gate med < 0.053)
+  local_points     max 3.88170  med_rel 0.02471  (gate med < 0.047)
+  conf             max 0.00963  med_rel 0.00193  (gate med < 0.009)
+  points           max 3.90723  med_rel 0.30678  (gate med < 0.49)
+  scale            torch 17.608130  cpp 17.472494  rel 0.00770
+  GATE: PASS  [pi4 q8_0]
+== pi4 q8_0 build-cuda (teaser) ==
+  pose16           max 0.19445  med_rel 0.03122  (gate med < 0.053)
+  local_points     max 4.47360  med_rel 0.02037  (gate med < 0.047)
+  conf             max 0.01161  med_rel 0.00203  (gate med < 0.009)
+  points           max 4.46806  med_rel 0.24493  (gate med < 0.49)
+  scale            torch 17.608130  cpp 17.447582  rel 0.00912
+  GATE: PASS  [pi4 q8_0]
+== pi4 q8_0 build-vulkan (teaser) ==
+  pose16           max 0.09770  med_rel 0.01088  (gate med < 0.053)
+  local_points     max 4.31417  med_rel 0.02123  (gate med < 0.047)
+  conf             max 0.01072  med_rel 0.00217  (gate med < 0.009)
+  points           max 4.45012  med_rel 0.34007  (gate med < 0.49)
+  scale            torch 17.608130  cpp 17.563555  rel 0.00253
+  GATE: PASS  [pi4 q8_0]
+==================================
+MATRIX: 9/9 PASS, 0 FAIL
+
+===== gate_teaser_f16act.log =====
+== pi4 f16 build-cuda (teaser) ==
+  pose16           max 0.09683  med_rel 0.01571  (gate med < 0.058)
+  local_points     max 3.24986  med_rel 0.00999  (gate med < 0.047)
+  conf             max 0.00794  med_rel 0.00151  (gate med < 0.009)
+  points           max 3.30600  med_rel 0.21740  (gate med < 0.49)
+  scale            torch 17.608130  cpp 17.640839  rel 0.00186
+  GATE: PASS  [pi4 f16]
+== pi4 f16 build-vulkan (teaser) ==
+  pose16           max 0.04562  med_rel 0.00362  (gate med < 0.058)
+  local_points     max 3.37430  med_rel 0.01055  (gate med < 0.047)
+  conf             max 0.00649  med_rel 0.00140  (gate med < 0.009)
+  points           max 3.49116  med_rel 0.19917  (gate med < 0.49)
+  scale            torch 17.608130  cpp 17.727690  rel 0.00679
+  GATE: PASS  [pi4 f16]
+== pi4 f32 build-cuda (teaser) ==
+  pose16           max 0.10905  med_rel 0.01857  (gate med < 0.058)
+  local_points     max 4.72279  med_rel 0.00927  (gate med < 0.047)
+  conf             max 0.00692  med_rel 0.00124  (gate med < 0.009)
+  points           max 4.78339  med_rel 0.19566  (gate med < 0.49)
+  scale            torch 17.608130  cpp 17.584244  rel 0.00136
+  GATE: PASS  [pi4 f32]
+== pi4 f32 build-vulkan (teaser) ==
+  pose16           max 0.08196  med_rel 0.01287  (gate med < 0.058)
+  local_points     max 3.70982  med_rel 0.00984  (gate med < 0.047)
+  conf             max 0.00618  med_rel 0.00120  (gate med < 0.009)
+  points           max 3.83793  med_rel 0.19506  (gate med < 0.49)
+  scale            torch 17.608130  cpp 17.638565  rel 0.00173
+  GATE: PASS  [pi4 f32]
+== pi4 q8_0 build-cuda (teaser) ==
+  pose16           max 0.19445  med_rel 0.03122  (gate med < 0.058)
+  local_points     max 4.27097  med_rel 0.01912  (gate med < 0.047)
+  conf             max 0.01161  med_rel 0.00203  (gate med < 0.009)
+  points           max 4.30260  med_rel 0.23985  (gate med < 0.49)
+  scale            torch 17.608130  cpp 17.447582  rel 0.00912
+  GATE: PASS  [pi4 q8_0]
+== pi4 q8_0 build-vulkan (teaser) ==
+  pose16           max 0.16653  med_rel 0.02664  (gate med < 0.058)
+  local_points     max 4.48322  med_rel 0.02283  (gate med < 0.047)
+  conf             max 0.01020  med_rel 0.00174  (gate med < 0.009)
+  points           max 4.37587  med_rel 0.29397  (gate med < 0.49)
+  scale            torch 17.608130  cpp 17.508417  rel 0.00566
+  GATE: PASS  [pi4 q8_0]
+==================================
+MATRIX: 6/6 PASS, 0 FAIL
+
+===== gate_fleet_vulkan.log =====
+== vggt_omega f16 build-vulkan ==
+  pose_enc         max 0.01085  med_rel 0.00154  (gate med < 0.01)
+  depth            max 0.14281  med_rel 0.00416  (gate med < 0.005)
+  depth_conf       max 0.08026  med_rel 0.00033  (gate med < 0.05)
+  GATE: PASS  [vggt_omega f16]
+== vggt_omega q8_0 build-vulkan ==
+  pose_enc         max 0.02050  med_rel 0.00385  (gate med < 0.03)
+  depth            max 0.17574  med_rel 0.00871  (gate med < 0.015)
+  depth_conf       max 0.05345  med_rel 0.00035  (gate med < 0.15)
+  GATE: PASS  [vggt_omega q8_0]
+== vggt_omega q6_K build-vulkan ==
+  pose_enc         max 0.02497  med_rel 0.00459  (gate med < 0.04)
+  depth            max 0.43669  med_rel 0.02418  (gate med < 0.035)
+  depth_conf       max 0.19548  med_rel 0.00121  (gate med < 0.15)
+  GATE: PASS  [vggt_omega q6_K]
+== pi3 f16 build-vulkan ==
+  pose16           max 0.00213  med_rel 0.00034  (gate med < 0.01)
+  local_points     max 0.10512  med_rel 0.00338  (gate med < 0.01)
+  conf             max 0.41411  med_rel 0.03871  (gate med < 0.1)
+  GATE: PASS  [pi3 f16]
+== pi3 q8_0 build-vulkan ==
+  pose16           max 0.00748  med_rel 0.00100  (gate med < 0.03)
+  local_points     max 0.21074  med_rel 0.00558  (gate med < 0.03)
+  conf             max 0.85285  med_rel 0.04582  (gate med < 0.3)
+  GATE: PASS  [pi3 q8_0]
+== pi3 q5_K build-vulkan ==
+  pose16           max 0.01497  med_rel 0.00429  (gate med < 0.06)
+  local_points     max 0.38326  med_rel 0.05847  (gate med < 0.06)
+  conf             max 2.14596  med_rel 0.24909  (gate med < 0.6)
+  GATE: PASS  [pi3 q5_K]
+== pi3x f16 build-vulkan ==
+  pose16           max 0.00552  med_rel 0.00065  (gate med < 0.01)
+  local_points     max 0.51721  med_rel 0.01321  (gate med < 0.02)
+  conf             max 0.04172  med_rel 0.00724  (gate med < 0.1)
+  scale            torch 0.284635  cpp 0.284614  rel 0.00007
+  GATE: PASS  [pi3x f16]
+== pi3x q8_0 build-vulkan ==
+  pose16           max 0.00664  med_rel 0.00133  (gate med < 0.03)
+  local_points     max 1.28589  med_rel 0.01195  (gate med < 0.06)
+  conf             max 0.13894  med_rel 0.01686  (gate med < 0.3)
+  scale            torch 0.284635  cpp 0.284593  rel 0.00015
+  GATE: PASS  [pi3x q8_0]
+== pi3x q6_K build-vulkan ==
+  pose16           max 0.03339  med_rel 0.00512  (gate med < 0.03)
+  local_points     max 3.39773  med_rel 0.01121  (gate med < 0.06)
+  conf             max 0.52810  med_rel 0.05816  (gate med < 0.3)
+  scale            torch 0.284635  cpp 0.284944  rel 0.00108
+  GATE: PASS  [pi3x q6_K]
+== mapanything f16 build-vulkan ==
+  pose_raw         max 0.00540  med_rel 0.00054  (gate med < 0.01)
+  rays             max 0.00106  med_rel 0.00010  (gate med < 0.01)
+  depth            max 0.88304  med_rel 0.00181  (gate med < 0.01)
+  conf             max 0.00077  med_rel 0.00002  (gate med < 0.01)
+  pts3d            max 0.85765  med_rel 0.00206  (gate med < 0.02)
+  GATE: PASS  [mapanything f16]
+== mapanything q8_0 build-vulkan ==
+  pose_raw         max 0.01459  med_rel 0.00153  (gate med < 0.03)
+  rays             max 0.00191  med_rel 0.00044  (gate med < 0.03)
+  depth            max 1.60566  med_rel 0.00546  (gate med < 0.03)
+  conf             max 0.00332  med_rel 0.00013  (gate med < 0.03)
+  pts3d            max 1.46603  med_rel 0.00765  (gate med < 0.06)
+  GATE: PASS  [mapanything q8_0]
+== mapanything q6_K build-vulkan ==
+  pose_raw         max 0.03138  med_rel 0.00327  (gate med < 0.03)
+  rays             max 0.00113  med_rel 0.00011  (gate med < 0.03)
+  depth            max 2.75908  med_rel 0.00326  (gate med < 0.03)
+  conf             max 0.00233  med_rel 0.00011  (gate med < 0.03)
+  pts3d            max 2.59793  med_rel 0.00342  (gate med < 0.06)
+  GATE: PASS  [mapanything q6_K]
+== vggt f16 build-vulkan ==
+  pose_enc         max 0.00026  med_rel 0.00003  (gate med < 0.005)
+  depth            max 0.07839  med_rel 0.00791  (gate med < 0.012)
+  depth_conf       max 0.07224  med_rel 0.00000  (gate med < 0.03)
+  points           max 0.37679  med_rel 0.00207  (gate med < 0.03)
+  points_conf      max 0.11023  med_rel 0.00681  (gate med < 0.1)
+  GATE: PASS  [vggt f16]
+== vggt q8_0 build-vulkan ==
+  pose_enc         max 0.00220  med_rel 0.00047  (gate med < 0.015)
+  depth            max 0.11297  med_rel 0.01458  (gate med < 0.022)
+  depth_conf       max 0.08889  med_rel 0.00000  (gate med < 0.09)
+  points           max 0.60844  med_rel 0.00384  (gate med < 0.09)
+  points_conf      max 0.09238  med_rel 0.00662  (gate med < 0.3)
+  GATE: PASS  [vggt q8_0]
+== vggt q5_K build-vulkan ==
+  pose_enc         max 0.01712  med_rel 0.00381  (gate med < 0.03)
+  depth            max 0.24795  med_rel 0.05290  (gate med < 0.09)
+  depth_conf       max 0.78447  med_rel 0.00000  (gate med < 0.18)
+  points           max 0.70306  med_rel 0.01366  (gate med < 0.18)
+  points_conf      max 1.01417  med_rel 0.08410  (gate med < 0.6)
+  GATE: PASS  [vggt q5_K]
+== dust3r f16 build-vulkan ==
+  local_points     max 0.00477  med_rel 0.00159  (gate med < 0.02)
+  conf             max 0.01154  med_rel 0.00024  (gate med < 0.1)
+  GATE: PASS  [dust3r f16]
+== dust3r q8_0 build-vulkan ==
+  local_points     max 0.00458  med_rel 0.00254  (gate med < 0.06)
+  conf             max 0.01807  med_rel 0.00039  (gate med < 0.3)
+  GATE: PASS  [dust3r q8_0]
+== dust3r q6_K build-vulkan ==
+  local_points     max 0.02234  med_rel 0.01391  (gate med < 0.06)
+  conf             max 0.07366  med_rel 0.00191  (gate med < 0.3)
+  GATE: PASS  [dust3r q6_K]
+==================================
+MATRIX: 18/18 PASS, 0 FAIL

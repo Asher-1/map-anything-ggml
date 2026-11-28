@@ -28,16 +28,22 @@ import numpy as np  # noqa: E402
 
 CPP = Path(__file__).resolve().parent.parent
 QUANT_ORDER = ["f32", "f16", "q8_0", "q6_K", "q5_K"]
-# q5_K is kept only for pi3/vggt-1b (the two backends where it beats or
-# complements q6_K on the official 130 sets); retired models (omega/pi3x/
-# mapanything/dust3r) simply have no q5_K latency JSONs left to draw
+# tiers each arch SHIPS (2026-11-28): latency bars are filtered to these —
+# a retired tier's row may still sit in the 2026-11-27 CUDA/Vulkan latency
+# JSONs and the gate log may still carry its cells (mapanything q6_K /
+# vggt-1b q5_K / pi4 q6_K / every f32 GGUF were removed local + HF; pi4
+# q5_K was measured 2026-11-28 and never shipped)
+SHIPPED = {"vggt_omega": ["f16", "q8_0", "q6_K"], "pi3": ["f16", "q8_0", "q5_K"],
+           "pi3x": ["f16", "q8_0", "q6_K"], "vggt": ["f16", "q8_0"],
+           "mapanything": ["f16", "q8_0", "q5_K"], "dust3r": ["f16", "q8_0", "q6_K"],
+           "pi4": ["f16", "q8_0"]}
 QCOLOR = {"f32": "#8c564b", "f16": "#ff7f0e", "q8_0": "#2ca02c",
           "q6_K": "#9467bd", "q5_K": "#d62728"}
 GGUF_RES = {"vggt_omega": 512, "pi3": 518, "pi3x": 518, "vggt": 518,
-            "mapanything": 518, "dust3r": 512}
+            "mapanything": 518, "dust3r": 512, "pi4": 512}
 GGUF_STEM = {"vggt_omega": "vggt-omega", "pi3": "pi3", "pi3x": "pi3x",
              "vggt": "vggt-1b", "mapanything": "mapanything",
-             "dust3r": "dust3r"}
+             "dust3r": "dust3r", "pi4": "pi4"}
 # gguf filename stem differs from the results/charts dir name for omega
 # (files are vggt-omega-1b-512-<q>.gguf, dirs are vggt-omega/)
 GGUF_FILE = {"vggt_omega": "vggt-omega-1b-512"}
@@ -66,7 +72,12 @@ def chart_latency(lat, torch_refs, out, arch):
     ax.bar_label(bars, fmt="%.0f", fontsize=8)
     ax.set_yscale("log")  # CPU is ~1000x slower; log keeps GPU visible
     ax.set_ylim(top=max(vals) * 3)
+    # two adjacent "PyTorch\n..." labels ("fp32 CUDA" / "fp32 CUDA + tracking")
+    # collide horizontally; shorter of the two is harmless
     ax.set_xticks(range(len(labels)), labels, fontsize=8)
+    if len(torch_refs) > 1:
+        for t in ax.get_xticklabels()[:len(torch_refs)]:
+            t.set_rotation(15)
     ax.set_ylabel("inference latency, ms (P50, log)")
     ax.set_title(f"{arch} inference latency — official PyTorch vs cpp_ggml "
                  f"backends x quantizations ({GGUF_RES[arch]}x{GGUF_RES[arch]} S=2)")
@@ -176,8 +187,11 @@ def chart_parity(torch_prefix, cpp_prefix, spec_t, spec_c, out, arch):
         ax.set_ylabel("C++ ggml")
         ax.set_title(f"{name} parity  (corr {r:.5f})")
         ax.grid(alpha=0.3)
+    # resolution from the first per-pixel panel (pose panels are (S, n))
+    sp = next((s for _, s in spec_c if len(s) >= 3), None)
+    frames = f"{sp[1]}x{sp[2]} frames" if sp else "fixed frames"
     fig.suptitle(f"{arch} (cpp f16 CUDA) vs official torch f32 — fixed "
-                 f"frames518.bin")
+                 f"{frames}")
     fig.tight_layout()
     fig.savefig(out, dpi=130)
     plt.close(fig)
@@ -225,6 +239,14 @@ SPECS = {
         [("pts3d_all", (2, 512, 512, 3)), ("conf_all", (2, 512, 512))],
         [("local_points", (2, 512, 512, 3)), ("conf", (2, 512, 512))],
         "local_points", "local_points"),
+    # pi4: pi3-family contract + metric scale; spy pose_raw (S,12) raw and
+    # pose16 (S,16) METRIC c2w; gates at 512x512 (patch 16, refiner)
+    "pi4": (
+        [("pose16", (2, 16)), ("local_points", (2, 512, 512, 3)),
+         ("conf", (2, 512, 512))],
+        [("pose", (2, 16)), ("local_points", (2, 512, 512, 3)),
+         ("conf", (2, 512, 512))],
+        "pose16", "local_points"),
 }
 
 
@@ -232,7 +254,7 @@ def main() -> None:
     ap = argparse.ArgumentParser()
     ap.add_argument("--arch", required=True,
                     choices=["vggt_omega", "pi3", "pi3x", "vggt",
-                             "mapanything", "dust3r"],
+                             "mapanything", "dust3r", "pi4"],
                     help="results/charts directory stem (vggt = vggt-1b; "
                              "vggt_omega = the 512 flagship, gates at 512; "
                              "dust3r runs at 512)")
@@ -261,13 +283,20 @@ def main() -> None:
     lat = {}
     lstem = GGUF_FILE.get(arch, stem)
     for p in sorted(res.glob(f"latency_{lstem}_*.json")):
+        if "_tracking" in p.stem or "_f16act" in p.stem:
+            # pi4 optional tiers (tracking heads / --f16-act encoder island)
+            # are separate latency rows, not the default bar: sorted-glob order
+            # would let them silently overwrite the default value
+            continue
         r = load_json(p)
-        if int(r.get("S", 2)) != 2:
+        if int(r.get("S", 2)) != 2 or r.get("tracking") or r.get("f16_act"):
             # S-sweep throughput files (S=4/8): sorted-glob order would let
             # them silently overwrite the S=2 baseline bars (omega's f16
             # CUDA bar once showed the S=8 463ms instead of 93ms)
             continue
         for q, e in r["entries"].items():
+            if q not in SHIPPED[arch]:
+                continue  # retired tier row left in the 2026-11-27 JSON
             # CLI records ggml's native backend names (CUDA0/Vulkan0);
             # normalize so chart_latency's ("CUDA","Vulkan","CPU") loop
             # sees them (CUDA0 != CUDA silently dropped every GPU bar)
@@ -279,10 +308,16 @@ def main() -> None:
     for p in sorted(res.glob("bench_torch_*.json")):
         r = load_json(p)
         lbl = p.stem.replace("bench_torch_", "").replace(arch, "").strip("_")
-        lbl = (lbl.replace("cuda_tf32", "fp32+TF32 CUDA")
+        lbl = (lbl.replace("cuda_tracking", "fp32 CUDA + tracking")
+                  .replace("cuda_tf32", "fp32+TF32 CUDA")
                   .replace("cuda", "fp32 CUDA")
                   .replace("cpu", "fp32 CPU").strip("_")) or "fp32 CUDA"
         torch_refs[lbl] = r["infer_ms_p50"]
+    if torch_refs and len(torch_refs) > 1:
+        # torch bars first (grey), optional tiers (tracking / TF32) last so the
+        # default baseline sits next to the f16 cpp bar
+        torch_refs = dict(sorted(torch_refs.items(),
+                                 key=lambda kv: kv[0] != "fp32 CUDA"))
     if not torch_refs:
         # omega's torch baseline predates bench_torch_pi3x.py: its
         # pytorch_baseline_*.json stores per-sample ms instead of a p50
@@ -304,7 +339,7 @@ def main() -> None:
 
     gate = parse_gate_log(args.gate_log)
     gate = {(q, b): v for (a, q, b), v in gate.items()
-            if a == arch and q in QUANT_ORDER
+            if a == arch and q in SHIPPED[arch]
             and b in ("cpu", "cuda", "vulkan")}
     if not gate:
         known = sorted({a for (a, q, b) in parse_gate_log(args.gate_log)})

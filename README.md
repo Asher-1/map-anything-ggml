@@ -59,31 +59,64 @@ The framework provides the **complete stack**—data processing, training, infer
 
 ## cpp_ggml — Pure C++ (ggml) Inference
 
-[`cpp_ggml/`](cpp_ggml/) is a **pure C++ ggml inference stack** for six
+[`cpp_ggml/`](cpp_ggml/) is a **pure C++ ggml inference stack** for seven
 feed-forward 3D-vision models with **zero PyTorch dependency at runtime**:
-VGGT-Omega (default), VGGT-1B, Pi3, Pi3X, MapAnything and DUSt3R — each
+VGGT-Omega (default), VGGT-1B, Pi3, Pi3X, Pi4, MapAnything and DUSt3R — each
 verified against its official PyTorch implementation with the
-quantization x backend gate matrix (f32/f16/q8_0 plus ONE measured K
-tier per model — q6_K or q5_K, chosen by official-protocol accuracy —
-x CPU/CUDA/Vulkan) and the
-official MapAnything ETH3D protocol
-(130 sets, two-sided deltas < 1% everywhere).
+quantization x backend gate matrix (f16/q8_0 plus ONE measured K tier per
+model — q6_K or q5_K, chosen by official-protocol accuracy; pi4 and vggt-1b
+stop at q8_0 — x CPU/CUDA/Vulkan, 57/57 PASS on 2026-11-28 + 3/3 for
+mapanything's q5_K tier added later that day) and
+the official MapAnything ETH3D protocol
+(130 sets; cpp f16 within 1% of torch on depth / pointmaps / ATE for six
+models, 3.9% for pi3).
 
-**Cross-model accuracy** (official protocol, official torch side — full
-tables in [cpp_ggml/FEATURE_PARITY_AUDIT.md](cpp_ggml/FEATURE_PARITY_AUDIT.md)):
+**Cross-model accuracy** (official protocol, official torch side, 2026-11-27;
+all two-sided tables and every quant tier in
+[cpp_ggml/models/MODEL_CARDS.md](cpp_ggml/models/MODEL_CARDS.md)):
 
-| Model | pointmaps↓ | depth↓ | ATE↓ | rot°↓ | metric scale↓ | CUDA speedup |
+| Model | pointmaps↓ | depth↓ | ATE↓ | rot°↓ | metric scale↓ | CUDA speedup (q8_0) |
 |---|---|---|---|---|---|---|
-| **vggt-omega** (default) | **0.0302** | **0.0208** | **0.0065** | **0.56** | 0.762 | 0.87x |
-| pi3x | 0.0533 | 0.0369 | 0.0162 | 2.11 | 0.251 | 1.44-1.50x |
-| mapanything | 0.0553 | 0.0469 | 0.0124 | 0.92 | **0.162** | **1.64-2.23x** |
-| pi3 | 0.0650 | 0.0485 | 0.0172 | 1.82 | 0.733 | ~1.0x |
-| vggt-1b | 0.0674 | 0.0541 | 0.0208 | 2.28 | 0.788 | 1.60-1.69x |
-| dust3r | 0.1008 | 0.1033 | 0.0509 | 2.77 | 0.897 | **1.71-1.75x** |
+| **vggt-omega** (default) | **0.0302** | **0.0209** | **0.0066** | **0.68** | 0.762 | 0.88x |
+| pi4 | 0.0483 | 0.0371 | 0.0119 | 1.35 | 0.197 | 1.07x |
+| pi3x | 0.0533 | 0.0369 | 0.0162 | 2.11 | 0.251 | 1.39x |
+| mapanything | 0.0553 | 0.0469 | 0.0124 | 0.92 | **0.162** | 1.91x † |
+| vggt-1b | 0.0718 | 0.0510 | 0.0235 | 2.30 | 0.788 | 1.63x |
+| pi3 | 0.0721 | 0.0511 | 0.0192 | 2.02 | 0.733 | **2.06x** |
+| dust3r | 0.1008 | 0.1033 | 0.0509 | 2.77 | 0.897 | 1.71x |
+
+† mapanything's latency was re-measured on 2026-11-28 (q5_K tier added) under
+a heavier shared desktop load than the other rows; see `cpp_ggml/models/MODEL_CARDS.md` §1.1.
 
 **Pick a model**: vggt-omega for best accuracy · mapanything for metric
-scale & poses · dust3r for resource-constrained devices / throughput ·
-pi3x for a balanced paper-pinned alternative.
+scale & poses · pi4 for metric 4D geometry and point tracking · dust3r for
+resource-constrained devices / throughput · pi3x for a balanced paper-pinned
+alternative.
+
+### Fleet comparison — all seven models under one protocol
+
+![fleet accuracy vs latency](https://github.com/Asher-1/map-anything-ggml/raw/main/cpp_ggml/benchmarks/charts/fleet/accuracy_vs_latency.png)
+
+*Accuracy vs CUDA latency (official ETH3D 130 sets, cpp side; filled = f16, ring = the shipped K tier, line = one model; a ring around a dot = both tiers equally fast, as for pi4 whose q8_0 buys no latency). Left-and-down wins; AUC@5 is the one higher-is-better panel.*
+
+| Pick | Model | Why (from the chart) |
+|---|---|---|
+| Accuracy at any cost | **vggt-omega** | first on all five accuracy panels (depth 0.0209, ATE 0.0066, AUC@5 78.3) at 74 ms q8_0 |
+| Metric scale + speed | **mapanything** | best metric scale (0.161), ATE 0.0124, q8_0 130 ms = 1.85x torch |
+| Metric 4D + tracking | **pi4** | second on depth / ATE, metric scale 0.208, 0.89 GB q8_0 — but 171 ms |
+| Fastest absolute CUDA | **vggt-omega** / **dust3r** | 74 ms / 78 ms q8_0 (omega: best accuracy AND lowest latency — but 0.88x its own tiny 65 ms baseline) |
+| Throughput / CPU | **dust3r** | 78 ms CUDA (second after omega), 4.1 s CPU, 0.60 GB q6_K; pair-wise only, least accurate |
+| Balanced / paper-pinned | **pi3x** | pointmaps 0.0535, AUC@5 66.5 (second), 1.34x torch |
+
+![fleet speedup vs torch](https://github.com/Asher-1/map-anything-ggml/raw/main/cpp_ggml/benchmarks/charts/fleet/speedup_vs_torch.png)
+
+*Speed vs the official torch fp32 CUDA baseline (left) and absolute CPU latency (right). pi3 leads at 2.00x (q5_K; 2.06x on q8_0); omega is the only model slower than its official baseline (0.82x on q6_K, 0.88x on q8_0) — yet at 74 ms it is still the fleet's lowest absolute CUDA latency; its baseline is only 65 ms.*
+
+![fleet size vs accuracy](https://github.com/Asher-1/map-anything-ggml/raw/main/cpp_ggml/benchmarks/charts/fleet/size_vs_accuracy.png)
+
+*Quantization Pareto: q8_0 is 45%-72% of the f16 size (28%-55% smaller) at within-protocol-noise accuracy; the K tier trims a further 17%-35% for the five models that ship one.*
+
+Full reading guide, rank tables (all six metrics, every shipped tier x backend) and the per-card two-sided tables: [cpp_ggml/models/MODEL_CARDS.md](cpp_ggml/models/MODEL_CARDS.md) §1.2-1.3; raw numbers: [fleet_summary.md](cpp_ggml/benchmarks/charts/fleet/fleet_summary.md).
 
 Example charts (per-model latency bars, gate heatmaps, quantization
 Pareto, parity scatters and courtyard reconstructions — all of them in
@@ -109,6 +142,7 @@ quantization matrices and the porting notes.
 
 - [Overview](#overview)
 - [cpp\_ggml — Pure C++ (ggml) Inference](#cpp_ggml--pure-c-ggml-inference)
+  - [Fleet comparison — all seven models under one protocol](#fleet-comparison--all-seven-models-under-one-protocol)
 - [Table of Contents](#table-of-contents)
 - [Quick Start](#quick-start)
   - [Installation](#installation)

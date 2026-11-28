@@ -1,0 +1,51 @@
+diff --git a/src/ggml-cuda/ggml-cuda.cu b/src/ggml-cuda/ggml-cuda.cu
+index c5e3c6c..0774ac0 100644
+--- a/src/ggml-cuda/ggml-cuda.cu
++++ b/src/ggml-cuda/ggml-cuda.cu
+@@ -1509,12 +1509,28 @@ static void ggml_cuda_mul_mat_cublas_impl(ggml_backend_cuda_context & ctx, const
+     const void * beta = traits::get_beta();
+ 
+     const int cc = ggml_cuda_info().devices[ctx.device].cc;
++    // map-anything-ggml patch 0022: a dst whose type equals the compute type
++    // is written DIRECTLY by cuBLAS. Before, every F16xF16 GEMM wrote an F16
++    // temp and converted it to F32 (to_fp32_cuda), even when the caller
++    // retypped the result to F16 — which then overflowed the F16 dst. The
++    // direct path removes both the temp and the conversion (pi4's F16
++    // activation island: ~8 ms/run of convert + re-cast kernels). Callers
++    // that leave dst F32 are unaffected.
++    const bool direct_out = dst->type == compute_type;
++    if (compute_type != GGML_TYPE_F32 && dst->type != GGML_TYPE_F32 && !direct_out) {
++        GGML_ABORT("mul_mat: non-F32 dst (%s) with a different compute type (GGML_PREC_F32 forces F32 compute)",
++                   ggml_type_name(dst->type));
++    }
+     bool prefer_f32_output = false;
+     if (compute_type == GGML_TYPE_F16) {
+         prefer_f32_output = cc == GGML_CUDA_CC_VOLTA || GGML_CUDA_CC_IS_RDNA4(cc) || GGML_CUDA_CC_IS_CDNA(cc);
+     } else if (compute_type == GGML_TYPE_BF16) {
+         prefer_f32_output = !GGML_CUDA_CC_IS_RDNA3(cc) && !GGML_CUDA_CC_IS_CDNA(cc);
+     }
++    // the F32-compute variant of the conversion path assumes an F32 dst
++    if (direct_out) {
++        prefer_f32_output = false;
++    }
+ 
+     if (prefer_f32_output) {
+         dst_ptr = (char *) dst_ddf;
+@@ -1525,6 +1541,8 @@ static void ggml_cuda_mul_mat_cublas_impl(ggml_backend_cuda_context & ctx, const
+     } else {
+         if constexpr (compute_type == GGML_TYPE_F32) {
+             dst_ptr = (char *) dst_ddf;  // Direct F32 output
++        } else if (direct_out) {
++            dst_ptr = (char *) dst_ddf;  // direct output in the compute type (patch 0022)
+         } else {
+             dst_ptr = (char *) dst_temp.alloc(ne_dst);
+             nbd2 /= sizeof(float) / sizeof(cuda_t);
+@@ -1615,7 +1633,7 @@ static void ggml_cuda_mul_mat_cublas_impl(ggml_backend_cuda_context & ctx, const
+     }
+ 
+     // Convert output back to F32 if needed
+-    if (cu_data_type != CUDA_R_32F) {
++    if (cu_data_type != CUDA_R_32F && !direct_out) {
+         const to_fp32_cuda_t to_fp32_cuda = ggml_get_to_fp32_cuda(traits::ggml_type_val);
+         to_fp32_cuda(dst_temp.get(), dst_ddf, ne_dst, main_stream);
+     }

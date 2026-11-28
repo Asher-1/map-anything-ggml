@@ -1,0 +1,273 @@
+diff --git a/include/ggml-vulkan.h b/include/ggml-vulkan.h
+index ed5ea5f..29608c8 100644
+--- a/include/ggml-vulkan.h
++++ b/include/ggml-vulkan.h
+@@ -24,6 +24,11 @@ GGML_BACKEND_API ggml_backend_buffer_type_t ggml_backend_vk_host_buffer_type(voi
+ 
+ GGML_BACKEND_API ggml_backend_reg_t ggml_backend_vk_reg(void);
+ 
++// mapggml patch 0007: tag for the fused submconv custom op (GGML_OP_CUSTOM
++// nodes carrying this fun pointer are dispatched to the Vulkan gather+GEMM
++// kernel; mirrors ggml_cuda_submconv_fun in ggml-cuda.h).
++GGML_BACKEND_API void ggml_vk_submconv_fun(struct ggml_tensor * dst, int ith, int nth, void * userdata);
++
+ #ifdef  __cplusplus
+ }
+ #endif
+diff --git a/src/ggml-vulkan/ggml-vulkan.cpp b/src/ggml-vulkan/ggml-vulkan.cpp
+index 5bda97a..20a5dc3 100644
+--- a/src/ggml-vulkan/ggml-vulkan.cpp
++++ b/src/ggml-vulkan/ggml-vulkan.cpp
+@@ -1038,6 +1038,7 @@ struct vk_device_struct {
+     vk_pipeline pipeline_group_norm_f32;
+     vk_pipeline pipeline_rms_norm_f32;
+     vk_pipeline pipeline_rms_norm_mul_f32;
++    vk_pipeline pipeline_submconv;   // patch 0007: fused gather+GEMM custom op
+     vk_pipeline pipeline_rms_norm_mul_add_f32;
+     vk_pipeline pipeline_rms_norm_mul_add_mul_f32;
+     vk_pipeline pipeline_rms_norm_mul_add_partials_f32;
+@@ -1587,6 +1588,12 @@ struct vk_op_unary_push_constants {
+ };
+ static_assert(sizeof(vk_op_unary_push_constants) <= 128, "sizeof(vk_op_unary_push_constants) must be <= 128");
+ 
++// mapggml patch 0007: fused submconv (gather+GEMM) custom op
++struct vk_op_submconv_push_constants {
++    uint32_t N; uint32_t Ci; uint32_t Co;
++};
++static_assert(sizeof(vk_op_submconv_push_constants) <= 128, "sizeof(vk_op_submconv_push_constants) must be <= 128");
++
+ static vk_op_unary_push_constants vk_op_unary_push_constants_init(const ggml_tensor * src0, const ggml_tensor * dst, int64_t ne = 0) {
+     GGML_ASSERT(ne != 0 || (ggml_nelements(src0) == ggml_nelements(dst)));
+     ne = ne != 0 ? ne : ggml_nelements(dst);
+@@ -5804,6 +5811,7 @@ static void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
+     ggml_vk_create_pipeline(device, device->pipeline_group_norm_f32, "group_norm_f32", group_norm_f32_len, group_norm_f32_data, "main", 2, sizeof(vk_op_push_constants), {1, 1, 1}, {}, 1);
+ 
+     ggml_vk_create_pipeline(device, device->pipeline_rms_norm_f32, "rms_norm_f32", rms_norm_f32_len, rms_norm_f32_data, "main", 4, sizeof(vk_op_binary_push_constants), {1, 1, 1}, {0, 0}, 1, true);
++    ggml_vk_create_pipeline(device, device->pipeline_submconv, "submconv_f32", submconv_f32_len, submconv_f32_data, "main", 4, sizeof(vk_op_submconv_push_constants), {1, 1, 1}, {}, 1);
+     ggml_vk_create_pipeline(device, device->pipeline_rms_norm_mul_f32, "rms_norm_mul_f32", rms_norm_f32_len, rms_norm_f32_data, "main", 4, sizeof(vk_op_binary_push_constants), {1, 1, 1}, {0, 1}, 1, true);
+     ggml_vk_create_pipeline(device, device->pipeline_rms_norm_mul_add_f32, "rms_norm_mul_add_f32", rms_norm_mul_add_f32_len, rms_norm_mul_add_f32_data, "main", 5, sizeof(vk_op_binary_push_constants), {1, 1, 1}, {0, 1, 0}, 1, true);
+     ggml_vk_create_pipeline(device, device->pipeline_rms_norm_mul_add_mul_f32, "rms_norm_mul_add_mul_f32", rms_norm_mul_add_f32_len, rms_norm_mul_add_f32_data, "main", 5, sizeof(vk_op_binary_push_constants), {1, 1, 1}, {0, 1, 1}, 1, true);
+@@ -13746,6 +13754,50 @@ static void ggml_vk_norm(ggml_backend_vk_context * ctx, vk_context& subctx, cons
+     ggml_vk_op_f32(ctx, subctx, src0, nullptr, nullptr, nullptr, dst, GGML_OP_NORM, std::move(p));
+ }
+ 
++// mapggml patch 0007: fused submanifold conv3x3x3 (gather + GEMM), the
++// Vulkan twin of CUDA's ggml_cuda_submconv (patch 0003). Layout contract
++// and sentinel/dead-row semantics are identical (see submconv.comp).
++static void ggml_vk_submconv(ggml_backend_vk_context * ctx, vk_context& subctx, ggml_tensor * dst) {
++    const ggml_tensor * x   = dst->src[0];
++    const ggml_tensor * idx = dst->src[1];
++    const ggml_tensor * w   = dst->src[2];
++    GGML_ASSERT(x->type == GGML_TYPE_F16);
++    GGML_ASSERT(idx->type == GGML_TYPE_I32);
++    GGML_ASSERT(w->type == GGML_TYPE_F32);
++    GGML_ASSERT(ggml_is_contiguous(x) && ggml_is_contiguous(idx) &&
++                ggml_is_contiguous(w) && ggml_is_contiguous(dst));
++    const uint32_t Ci = (uint32_t)x->ne[0];
++    const uint32_t N  = (uint32_t)x->ne[1];
++    const uint32_t Co = (uint32_t)dst->ne[0];
++    GGML_ASSERT(w->ne[0] == (int64_t)27 * Ci && w->ne[1] == Co);
++    GGML_ASSERT(dst->ne[1] == N && idx->ne[0] == (int64_t)N * 27);
++
++    vk_op_submconv_push_constants p{ N, Ci, Co };
++    vk_pipeline pipeline = ctx->device->pipeline_submconv;
++    ggml_pipeline_request_descriptor_sets(ctx, pipeline, 1);
++    vk_subbuffer x_buf   = ggml_vk_tensor_subbuffer(ctx, x, true);
++    vk_subbuffer idx_buf = ggml_vk_tensor_subbuffer(ctx, idx, true);
++    vk_subbuffer w_buf   = ggml_vk_tensor_subbuffer(ctx, w, true);
++    vk_subbuffer dst_buf = ggml_vk_tensor_subbuffer(ctx, dst, true);
++    // one subgroup owns a contiguous row span; cap the grid so the
++    // per-batch weight re-reads amortize (same 1024 cap as the CUDA
++    // kernel). 128 threads/workgroup; R=8 rows per batch.
++    const uint32_t spw = std::max(1u, 128 / ctx->device->subgroup_size);
++    uint32_t grid = CEIL_DIV(N, 8 * spw);
++    grid = std::min(grid, 1024u);
++    grid = std::max(grid, 1u);
++    ggml_vk_dispatch_pipeline(ctx, subctx, pipeline,
++        { x_buf, idx_buf, w_buf, dst_buf }, p, { grid, 1, 1 });
++}
++
++// Generic-custom-op tag: the Vulkan backend dispatches on this pointer
++// before ever invoking it (mirrors ggml_cuda_submconv_fun); the builder
++// only emits the node for the Vulkan backend.
++void ggml_vk_submconv_fun(ggml_tensor * dst, int ith, int nth, void * userdata) {
++    GGML_UNUSED(dst); GGML_UNUSED(ith); GGML_UNUSED(nth); GGML_UNUSED(userdata);
++    GGML_ABORT("submconv custom op evaluated outside the Vulkan backend");
++}
++
+ static void ggml_vk_group_norm(ggml_backend_vk_context * ctx, vk_context& subctx, const ggml_tensor * src0, ggml_tensor * dst) {
+     const int * int_op_params = (const int *)dst->op_params;
+     const float * float_op_params = (const float *)dst->op_params;
+@@ -16526,6 +16578,20 @@ static bool ggml_vk_build_graph(ggml_backend_vk_context * ctx, ggml_cgraph * cgr
+         ggml_vk_opt_step_sgd(ctx, compute_ctx, src0, src1, src2, node);
+ 
+         break;
++    case GGML_OP_CUSTOM:
++        {
++            // mapggml patch 0007: GGML_OP_CUSTOM nodes tagged with the
++            // fused submconv kernel are dispatched natively (mirrors the
++            // CUDA backend's patch-0003 dispatch); the generic callback
++            // is never invoked here.
++            ggml_custom_op_params cust_p;
++            memcpy(&cust_p, node->op_params, sizeof(cust_p));
++            if (cust_p.fun == ggml_vk_submconv_fun) {
++                ggml_vk_submconv(ctx, compute_ctx, node);
++                break;
++            }
++            return false;
++        }
+     default:
+         return false;
+     }
+@@ -19515,6 +19581,20 @@ static bool ggml_backend_vk_device_supports_op(ggml_backend_dev_t dev, const ggm
+             return ggml_is_contiguous(op->src[0]) && op->src[0]->type == GGML_TYPE_F32
+                 && ggml_is_contiguous(op->src[1]) && op->src[1]->type == GGML_TYPE_F32
+                 && op->type == GGML_TYPE_F32;
++        case GGML_OP_CUSTOM:
++            {
++                // mapggml patch 0007: only the tagged fused submconv kernel
++                // is supported (x F16 {Ci,N}, idx I32 {N*27}, w F32 {27*Ci,Co})
++                ggml_custom_op_params cust_p;
++                memcpy(&cust_p, op->op_params, sizeof(cust_p));
++                return cust_p.fun == ggml_vk_submconv_fun &&
++                       op->type == GGML_TYPE_F32 &&
++                       op->src[0] != nullptr && op->src[0]->type == GGML_TYPE_F16 &&
++                       op->src[1] != nullptr && op->src[1]->type == GGML_TYPE_I32 &&
++                       op->src[2] != nullptr && op->src[2]->type == GGML_TYPE_F32 &&
++                       ggml_is_contiguous(op->src[0]) && ggml_is_contiguous(op->src[1]) &&
++                       ggml_is_contiguous(op->src[2]) && ggml_is_contiguous(op);
++            }
+         case GGML_OP_LOG:
+         case GGML_OP_TRI:
+         case GGML_OP_DIAG:
+diff --git a/src/ggml-vulkan/vulkan-shaders/submconv.comp b/src/ggml-vulkan/vulkan-shaders/submconv.comp
+new file mode 100644
+index 0000000..6f657b6
+--- /dev/null
++++ b/src/ggml-vulkan/vulkan-shaders/submconv.comp
+@@ -0,0 +1,111 @@
++#version 450
++
++// mapggml patch 0007: fused submanifold conv3x3x3 (gather + GEMM), the
++// Vulkan twin of the CUDA submconv.cu kernel (patch 0003). Replaces the
++// im2col path (concat zero row -> get_rows -> reshape -> mul_mat) which
++// materializes 27x the activation traffic per conv. The gather happens
++// inside the K loop; nothing is materialized.
++//
++// Layout contract (iron rule #4), identical to the CUDA kernel:
++//   binding 0  x   {Ci, N}      F16  ne0=Ci fastest <=> numpy (N, Ci)
++//   binding 1  idx {N*27}       I32  flat [t*27+k]; sentinel value N
++//                                    addresses a virtual zero row
++//   binding 2  w   {27*Ci, Co}  F32  flat [(co*27+k)*Ci + c] (FlexGEMM)
++//   binding 3  dst {Co, N}      F32
++//
++// Design: one SUBGROUP owns a contiguous span of output rows (grid-stride
++// split, grid capped host-side to amortize the weight re-reads). Lane =
++// output channel co (co-tiles stride by gl_SubgroupSize, so any subgroup
++// width works). Loop order is row-batch OUTER, co-tile INNER: the k x 32
++// weight tile is read ONCE per batch and reused across all co-tiles
++// (co0-outer re-read the whole weight matrix once per batch — 8x traffic
++// at rpw=64, measured 5.7 ms/conv vs 1.8 ms im2col). Per (batch, co-tile,
++// ci-chunk, k) the lane converts its 32 weights to f16-rounded f32
++// REGISTERS (same rounding as the CUDA smem staging and the im2col-f16
++// mul_mat path), then reuses them across the batch's rows. x loads are
++// uniform across lanes (same neighbor row) -> hardware broadcast, one
++// sector per element. No shared memory, no barriers: the accumulator
++// lives in registers across ALL ci-chunks and k, so dst is written
++// exactly once per element (no CUDA-style RMW).
++// Accumulation order per output: ci-chunk outer, k ascending, c inner —
++// the same k sequence as the CUDA kernel (its k-half split only staged
++// smem; the f32 partials were exact).
++// Dead-row early exit: a slot is dead iff idx[t*27+13] == N (k=13 is the
++// (0,0,0) self offset); dead rows form a suffix of each batch (active
++// sets are prefix-contiguous) and write exact zeros (gallocr may recycle
++// dirty buffers).
++
++#extension GL_EXT_shader_16bit_storage : require
++#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
++#extension GL_EXT_control_flow_attributes : enable
++#extension GL_KHR_shader_subgroup_basic : enable
++
++#define SUBMCONV_R 8
++
++layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
++
++layout(push_constant) uniform parameter {
++    uint N; uint Ci; uint Co;
++} p;
++
++layout(binding = 0) readonly buffer A { float16_t data_x[]; };
++layout(binding = 1) readonly buffer B { int data_idx[]; };
++layout(binding = 2) readonly buffer C { float data_w[]; };
++layout(binding = 3) writeonly buffer D { float data_dst[]; };
++
++void main() {
++    const uint sg   = gl_SubgroupSize;
++    const uint lane = gl_SubgroupInvocationID;
++    const uint spw  = gl_WorkGroupSize.x / sg;      // subgroups per workgroup
++    const uint nsg  = gl_NumWorkGroups.x * spw;
++    const uint wid  = gl_WorkGroupID.x * spw + gl_SubgroupID;
++    const uint rpw  = (p.N + nsg - 1) / nsg;        // rows per subgroup
++    const uint tbeg = wid * rpw;
++    if (tbeg >= p.N) {
++        return;
++    }
++    const uint tend = min(tbeg + rpw, p.N);
++
++    for (uint tb = tbeg; tb < tend; tb += SUBMCONV_R) {
++        const uint rows = min(uint(SUBMCONV_R), tend - tb);
++        // dead rows form a suffix of the batch: scan back to the last
++        // live row (uniform across lanes — idx is row-uniform)
++        uint lv = rows;
++        while (lv > 0 && data_idx[(tb + lv - 1) * 27 + 13] == int(p.N)) {
++            lv--;
++        }
++        for (uint co0 = 0; co0 < p.Co; co0 += sg) {
++            const uint co = co0 + lane;
++            if (co >= p.Co) {
++                continue;   // no barriers below — divergence is safe
++            }
++            float acc[SUBMCONV_R];
++            [[unroll]] for (uint r = 0; r < SUBMCONV_R; r++) {
++                acc[r] = 0.0f;
++            }
++            for (uint ci0 = 0; ci0 < p.Ci; ci0 += 32) {
++                for (uint k = 0; k < 27 && lv > 0; k++) {
++                    // this k's 32 weights -> f16-rounded f32 registers,
++                    // reused across the batch's rows
++                    float wr[32];
++                    [[unroll]] for (uint c = 0; c < 32; c++) {
++                        wr[c] = float(float16_t(
++                            data_w[(co * 27 + k) * p.Ci + ci0 + c]));
++                    }
++                    for (uint r = 0; r < lv; r++) {
++                        const int nb = data_idx[(tb + r) * 27 + k];
++                        if (nb == int(p.N)) {
++                            continue;   // sentinel: exact zero contribution
++                        }
++                        [[unroll]] for (uint c = 0; c < 32; c++) {
++                            acc[r] += float(data_x[nb * p.Ci + ci0 + c]) * wr[c];
++                        }
++                    }
++                }
++            }
++            for (uint r = 0; r < rows; r++) {
++                data_dst[(tb + r) * p.Co + co] = r < lv ? acc[r] : 0.0f;
++            }
++        }
++    }
++}
+\ No newline at end of file
+diff --git a/src/ggml-vulkan/vulkan-shaders/vulkan-shaders-gen.cpp b/src/ggml-vulkan/vulkan-shaders/vulkan-shaders-gen.cpp
+index 4d462f2..eca426f 100644
+--- a/src/ggml-vulkan/vulkan-shaders/vulkan-shaders-gen.cpp
++++ b/src/ggml-vulkan/vulkan-shaders/vulkan-shaders-gen.cpp
+@@ -849,6 +849,8 @@ void process_shaders() {
+     string_to_spv("group_norm_f32", "group_norm.comp", merge_maps(base_dict, {{"A_TYPE", "float"}, {"D_TYPE", "float"}}));
+     string_to_spv("rms_norm_f32", "rms_norm.comp", merge_maps(base_dict, {{"A_TYPE", "float"}, {"B_TYPE", "float"}, {"D_TYPE", "float"}}));
+     string_to_spv("rms_norm_mul_add_f32", "rms_norm.comp", merge_maps(base_dict, {{"A_TYPE", "float"}, {"B_TYPE", "float"}, {"D_TYPE", "float"}, {"RMS_NORM_ADD_FUSION", "1"}}));
++    // mapggml patch 0007: fused submanifold conv3x3x3 (gather + GEMM)
++    string_to_spv("submconv_f32", "submconv.comp", {});
+     string_to_spv("rms_norm_mul_add_partials_f32", "rms_norm_partials.comp", merge_maps(base_dict, {{"A_TYPE", "float"}, {"B_TYPE", "float"}, {"D_TYPE", "float"}, {"RMS_NORM_ADD_FUSION", "1"}}));
+     string_to_spv("rms_norm_set_rows_f32_f32", "rms_norm.comp", merge_maps(base_dict, {{"A_TYPE", "float"}, {"B_TYPE", "float"}, {"D_TYPE", "float"}, {"RMS_NORM_SET_ROWS_FUSION", "1"}}));
+     string_to_spv("rms_norm_set_rows_f32_f16", "rms_norm.comp", merge_maps(base_dict, {{"A_TYPE", "float"}, {"B_TYPE", "float"}, {"D_TYPE", "float16_t"}, {"RMS_NORM_SET_ROWS_FUSION", "1"}}));

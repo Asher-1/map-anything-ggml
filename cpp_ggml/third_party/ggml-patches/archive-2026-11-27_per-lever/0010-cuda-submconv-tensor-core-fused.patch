@@ -1,0 +1,421 @@
+mapggml: regenerated 2026-11-25 (lev14 Gap1 S1 patch-stack audit). The
+original 0010 also patched include/ggml-cuda.h and src/ggml-cuda/ggml-cuda.cu;
+0003 was later regenerated as a superset carrying those exact hunks, so this
+patch's .h/.cu hunks became duplicates -> forward AND reverse checks failed ->
+apply_ggml_patches.sh classified the WHOLE patch as "superseded" and skipped
+it, never creating the two new files below (fresh-worktree replay then failed
+at ggml-cuda.cu's #include "ggml-cuda/submconv_tc.cuh"). Only the new-file
+diffs remain; HEAD + 0001..0015 now replays byte-identical to the worktree.
+
+diff --git a/src/ggml-cuda/submconv_tc.cu b/src/ggml-cuda/submconv_tc.cu
+new file mode 100644
+index 0000000..87587af
+--- /dev/null
++++ b/src/ggml-cuda/submconv_tc.cu
+@@ -0,0 +1,371 @@
++#include "submconv_tc.cuh"
++
++// Tensor-core fused submanifold conv3x3x3 (lev7): out[t, co] =
++// sum_{k,c} x[idx[t*27+k], c] * w[co, k, c], mma.sync.m16n8k16 f16xf16
++// with f32 accumulation. Replaces the scalar-FMA fused kernel
++// (submconv.cu) on the gather-bound levels and the im2col cuBLAS path
++// on level 2. Deep levels (Co>=256) stay on im2col-f16 cuBLAS: the
++// microbench (tests/submconv_bench.cu, RTX 4090, kart 512x512 S=2
++// shapes) measured v13 at 0.87x (lvl3) / 0.43x (lvl4) there — the
++// per-warp acc register file (NT*16 f32) and the shrinking row grid
++// cannot beat cuBLAS's deep GEMM tiling.
++//
++// Layout contract (iron rule #4) — identical to submconv.cu except the
++// weight is pre-halved by a graph cast node:
++//   src0 x   {Ci, N}   F16  ne0=Ci fastest <=> numpy (N, Ci) row-major;
++//                      row N is the sentinel zero row (x has N+1 rows)
++//   src1 idx {N*27}    I32  flat [t*27+k]; sentinel value N reads x's
++//                      zero row directly (no in-kernel branch)
++//   src2 w16 {27*Ci, Co} F16 flat [(co*27+k)*Ci + c] — the SAME flat
++//                      bytes as the official FlexGEMM (Co, V, Ci) weight
++//   dst      {Co, N}   F32
++//
++// Two warp-autonomous variants (NO block-wide staging, NO __syncthreads:
++// the v9/v10 block-staged designs serialized all 8 warps on the slowest
++// gather every BK step — BENCH_NOGATHER probe proved the barrier
++// structure, not DRAM randomness, was the deep-level bottleneck):
++//
++// tc_v11 (Co<=32): every warp owns 16 output rows and pipelines its OWN
++// gather with cp.async 16B chunks (16 rows x 4 chunks = 2 per lane,
++// double-buffered, 20KB smem/block) against its mma stream. B fragments
++// load DIRECTLY from global w16 (weights L2-resident: 27*Ci*Co*2B <=
++// 14MB < 72MB L2). ntiles-outer: A is re-gathered per 32-co tile, fine
++// at Co=32 (one tile).
++//
++// tc_v13 (32<Co<=128): K-OUTER / co-INNER (A gathered ONCE per BK step,
++// every co tile consumes it from smem; acc[NT][4][4] persists across the
++// whole K loop) + SPLIT-K across grid.y: the deep-level loss is
++// PARALLELISM (lvl2 has N/16=1024 warps but each serially chews 108 BK
++// steps), so the K range is split into ksplit slices, each warp computes
++// a partial and atomicAdd's it into dst (f32; dst zeroed via
++// cudaMemsetAsync before launch). Summation order differs from a serial
++// K loop -> ~1e-3 rel vs cuBLAS, NOT bit-exact (gate floors decide).
++//
++// ROOT CAUSE lesson (the co>=32 half-zero saga): mma m16n8k16 yields
++// EIGHT columns; 4 ntt tiles = 32 cols per nt, NOT 64. The tile count
++// must be ceil(Co/32) with a 32-stride. The wrong (Co+63)/64 formula
++// left the upper half of every Co>=64 output unwritten and faked deep
++// "wins" (half the work). Six false hypotheses (races, spills, guard
++// hoisting, acc layout, atomics, B-load form) before the arithmetic was
++// checked against the mma shape.
++//
++// Microbench (same-load desktop, vs im2col-f16 ggml path):
++//   lvl0 N=262144 C=32:  v11 0.255ms = 12.9x
++//   lvl1 N=65536  C=64:  v13 0.264ms =  4.0x
++//   lvl2 N=16384  C=128: v13 0.208ms =  1.68x
++//   lvl3/4: negative, stay on cuBLAS.
++// Fragment layouts probe-verified in tests/tc_probe.cu (ldmatrix.x4
++// non-trans A [m][k]; B lane holds w[co][k][ci0+kk+(lane%4)*2+{0,1}]
++// and +8; C epilogue r0=lane/4, c0=(lane%4)*2, acc[2,3] at r0+8).
++
++#define SUBMCONV_TC_WPB 8
++
++template <int CI>
++__global__ void __launch_bounds__(256) submconv_tc_v11(
++        const __half * __restrict__ x, const int * __restrict__ idx,
++        const __half * __restrict__ w16, float * __restrict__ out,
++        int N, int Co) {
++    constexpr int BK = 32, PAD = 8;
++    constexpr int AS2 = (BK + PAD) / 2;      // 20 half2 per A row
++    extern __shared__ __half2 smem11[];
++    const int warp = threadIdx.x / 32, lane = threadIdx.x % 32;
++    __half2 * wA = smem11 + (size_t) warp * 2 * 16 * AS2;
++    const int t0 = (blockIdx.x * SUBMCONV_TC_WPB + warp) * 16;
++    if (t0 >= N) {
++        return;
++    }
++    const int K = 27 * CI;
++    const int nsteps = K / BK;
++    const int ntiles = (Co + 31) / 32;       // mma n8 x 4 ntt = 32 cols
++    float acc[4][4];
++
++    // cp.async one BK step of A rows for this warp: row width BK=32
++    // halves = 64B = FOUR 16B chunks; 16 rows x 4 chunks = 2 per lane.
++    auto issue = [&](int step, int buf) {
++        const int k = step / (CI / BK);
++        const int ci0 = (step % (CI / BK)) * BK;
++        __half2 * A = wA + buf * 16 * AS2;
++#pragma unroll
++        for (int j = lane; j < 64; j += 32) {
++            const int r = j / 4, h = j % 4;
++            const int t = t0 + r;
++            unsigned dst = smem_u32(A + r * AS2 + h * 4);
++            if (t < N) {
++                const int nb = idx[(size_t) t * 27 + k];
++                const void * src = x + (size_t) nb * CI + ci0 + h * 8;
++                asm volatile("cp.async.ca.shared.global [%0], [%1], 16, 16;\n"
++                             :: "r"(dst), "l"(src));
++            } else {
++                asm volatile("cp.async.ca.shared.global [%0], [%1], 16, 0;\n"
++                             :: "r"(dst), "l"(x));
++            }
++        }
++        asm volatile("cp.async.commit_group;\n");
++    };
++
++    for (int nt = 0; nt < ntiles; nt++) {
++        const int n0 = nt * 32;
++#pragma unroll
++        for (int i = 0; i < 4; i++) {
++#pragma unroll
++            for (int j = 0; j < 4; j++) {
++                acc[i][j] = 0.f;
++            }
++        }
++        issue(0, 0);
++        for (int s = 0; s < nsteps; s++) {
++            const int buf = s & 1;
++            if (s + 1 < nsteps) {
++                issue(s + 1, buf ^ 1);
++                asm volatile("cp.async.wait_group 1;\n");
++            } else {
++                // last step: wait_group 1 would allow THIS step's group
++                // to stay pending (ldmatrix reads A before the copy lands)
++                asm volatile("cp.async.wait_group 0;\n");
++            }
++            __syncwarp();
++            const int k = s / (CI / BK);
++            const int ci0 = (s % (CI / BK)) * BK;
++            const __half2 * A = wA + buf * 16 * AS2;
++#pragma unroll
++            for (int kk = 0; kk < BK; kk += 16) {
++                unsigned a[4];
++                const unsigned ar = smem_u32(A + (lane % 16) * AS2
++                                             + kk / 2 + (lane / 16) * 4);
++                asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 "
++                             "{%0,%1,%2,%3}, [%4];\n"
++                             : "=r"(a[0]), "=r"(a[1]), "=r"(a[2]), "=r"(a[3])
++                             : "r"(ar));
++#pragma unroll
++                for (int ntt = 0; ntt < 4; ntt++) {
++                    unsigned b[2] = {0u, 0u};
++                    const int co = n0 + ntt * 8 + lane / 4;
++                    if (co < Co) {
++                        const __half * wp = w16 + ((size_t) co * 27 + k) * CI
++                                            + ci0 + kk + (lane % 4) * 2;
++                        b[0] = *(const unsigned *) wp;
++                        b[1] = *(const unsigned *)(wp + 8);
++                    }
++                    MMA_M16N8K16(acc[ntt], a, b);
++                }
++            }
++            __syncwarp();
++        }
++        asm volatile("cp.async.wait_group 0;\n");
++        const int r0 = t0 + lane / 4;
++        const int c0 = n0 + (lane % 4) * 2;
++#pragma unroll
++        for (int ntt = 0; ntt < 4; ntt++) {
++            if (r0 < N && c0 + ntt * 8 + 1 < Co) {
++                float * o = out + (size_t) r0 * Co + c0 + ntt * 8;
++                o[0] = acc[ntt][0]; o[1] = acc[ntt][1];
++                o[(size_t) 8 * Co + 0] = acc[ntt][2];
++                o[(size_t) 8 * Co + 1] = acc[ntt][3];
++            }
++        }
++    }
++}
++
++template <int CI, int NT>
++__global__ void __launch_bounds__(256, 1) submconv_tc_v13(
++        const __half * __restrict__ x, const int * __restrict__ idx,
++        const __half * __restrict__ w16, float * __restrict__ out,
++        int N, int Co, int ksplit) {
++    constexpr int BK = 32, PAD = 8;
++    constexpr int AS2 = (BK + PAD) / 2;
++    extern __shared__ __half2 smem13[];
++    const int warp = threadIdx.x / 32, lane = threadIdx.x % 32;
++    __half2 * wA = smem13 + (size_t) warp * 2 * 16 * AS2;
++    const int t0 = (blockIdx.x * SUBMCONV_TC_WPB + warp) * 16;
++    if (t0 >= N) {
++        return;
++    }
++    const int K = 27 * CI;
++    const int nsteps = K / BK;
++    const int sper = nsteps / ksplit;        // host guarantees divisible
++    const int sbeg = blockIdx.y * sper, send = sbeg + sper;
++    float acc[NT * 16];
++    float (*accT)[4] = (float (*)[4]) acc;   // lvalue view for the MMA macro
++#pragma unroll
++    for (int nt = 0; nt < NT; nt++) {
++#pragma unroll
++        for (int i = 0; i < 4; i++) {
++#pragma unroll
++            for (int j = 0; j < 4; j++) {
++                acc[nt * 16 + i * 4 + j] = 0.f;
++            }
++        }
++    }
++    auto issue = [&](int step, int buf) {
++        const int k = step / (CI / BK);
++        const int ci0 = (step % (CI / BK)) * BK;
++        __half2 * A = wA + buf * 16 * AS2;
++#pragma unroll
++        for (int j = lane; j < 64; j += 32) {
++            const int r = j / 4, h = j % 4;
++            const int t = t0 + r;
++            unsigned dst = smem_u32(A + r * AS2 + h * 4);
++            if (t < N) {
++                const int nb = idx[(size_t) t * 27 + k];
++                const void * src = x + (size_t) nb * CI + ci0 + h * 8;
++                asm volatile("cp.async.ca.shared.global [%0], [%1], 16, 16;\n"
++                             :: "r"(dst), "l"(src));
++            } else {
++                asm volatile("cp.async.ca.shared.global [%0], [%1], 16, 0;\n"
++                             :: "r"(dst), "l"(x));
++            }
++        }
++        asm volatile("cp.async.commit_group;\n");
++    };
++    issue(sbeg, 0);
++    for (int s = sbeg; s < send; s++) {
++        const int buf = (s - sbeg) & 1;
++        if (s + 1 < send) {
++            issue(s + 1, buf ^ 1);
++            asm volatile("cp.async.wait_group 1;\n");
++        } else {
++            asm volatile("cp.async.wait_group 0;\n");
++        }
++        __syncwarp();
++        const int k = s / (CI / BK);
++        const int ci0 = (s % (CI / BK)) * BK;
++        const __half2 * A = wA + buf * 16 * AS2;
++#pragma unroll
++        for (int kk = 0; kk < BK; kk += 16) {
++            unsigned a[4];
++            const unsigned ar = smem_u32(A + (lane % 16) * AS2
++                                         + kk / 2 + (lane / 16) * 4);
++            asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 "
++                         "{%0,%1,%2,%3}, [%4];\n"
++                         : "=r"(a[0]), "=r"(a[1]), "=r"(a[2]), "=r"(a[3])
++                         : "r"(ar));
++#pragma unroll
++            for (int nt = 0; nt < NT; nt++) {
++#pragma unroll
++                for (int ntt = 0; ntt < 4; ntt++) {
++                    unsigned b[2] = {0u, 0u};
++                    const int co = nt * 32 + ntt * 8 + lane / 4;
++                    if (co < Co) {
++                        const __half * wp = w16 + ((size_t) co * 27 + k) * CI
++                                            + ci0 + kk + (lane % 4) * 2;
++                        b[0] = *(const unsigned *) wp;
++                        b[1] = *(const unsigned *)(wp + 8);
++                    }
++                    MMA_M16N8K16(accT[nt * 4 + ntt], a, b);
++                }
++            }
++        }
++        __syncwarp();
++    }
++    asm volatile("cp.async.wait_group 0;\n");
++    __syncwarp();
++    const int r0 = t0 + lane / 4;
++    const int c0 = (lane % 4) * 2;
++#pragma unroll
++    for (int nt = 0; nt < NT; nt++) {
++#pragma unroll
++        for (int ntt = 0; ntt < 4; ntt++) {
++            const int cc = nt * 32 + ntt * 8 + c0;
++            if (r0 < N && cc + 1 < Co) {
++                float * o = out + (size_t) r0 * Co + cc;
++                if (ksplit == 1) {
++                    o[0] = acc[nt * 16 + ntt * 4 + 0];
++                    o[1] = acc[nt * 16 + ntt * 4 + 1];
++                    o[(size_t) 8 * Co + 0] = acc[nt * 16 + ntt * 4 + 2];
++                    o[(size_t) 8 * Co + 1] = acc[nt * 16 + ntt * 4 + 3];
++                } else {
++                    // split-K partial: dst was zeroed before launch
++                    atomicAdd(o + 0, acc[nt * 16 + ntt * 4 + 0]);
++                    atomicAdd(o + 1, acc[nt * 16 + ntt * 4 + 1]);
++                    atomicAdd(o + (size_t) 8 * Co + 0, acc[nt * 16 + ntt * 4 + 2]);
++                    atomicAdd(o + (size_t) 8 * Co + 1, acc[nt * 16 + ntt * 4 + 3]);
++                }
++            }
++        }
++    }
++}
++
++void ggml_cuda_submconv_tc(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
++    const ggml_tensor * x   = dst->src[0];
++    const ggml_tensor * idx = dst->src[1];
++    const ggml_tensor * w16 = dst->src[2];
++    GGML_ASSERT(x->type == GGML_TYPE_F16);
++    GGML_ASSERT(idx->type == GGML_TYPE_I32);
++    GGML_ASSERT(w16->type == GGML_TYPE_F16);
++    GGML_ASSERT(ggml_is_contiguous(x) && ggml_is_contiguous(idx) &&
++                ggml_is_contiguous(w16) && ggml_is_contiguous(dst));
++    const int CI = (int) x->ne[0];
++    const int N  = (int) x->ne[1] - 1;   // last row = sentinel zero row
++    const int V  = (int) (idx->ne[0] / N);
++    const int Co = (int) dst->ne[0];
++    GGML_ASSERT(w16->ne[0] == (int64_t) V * CI && w16->ne[1] == Co);
++    GGML_ASSERT(dst->ne[1] == N && V == 27);
++    GGML_ASSERT(Co <= 128);
++
++    const int threads = SUBMCONV_TC_WPB * 32;
++    const int rowblocks = (N + SUBMCONV_TC_WPB * 16 - 1) /
++                          (SUBMCONV_TC_WPB * 16);
++    const size_t smem = (size_t) SUBMCONV_TC_WPB * 2 * 16 * 20 * sizeof(__half2);
++    cudaStream_t stream = ctx.stream();
++
++    if (Co <= 32) {
++        // v11: ntiles-outer, one 32-co tile at lvl0
++        switch (CI) {
++            case 32:
++                submconv_tc_v11<32><<<rowblocks, threads, smem, stream>>>(
++                    (const __half *) x->data, (const int *) idx->data,
++                    (const __half *) w16->data, (float *) dst->data, N, Co);
++                break;
++            default:
++                GGML_ABORT("submconv_tc: v11 unsupported Ci=%d", CI);
++        }
++        return;
++    }
++    // v13: K-outer/co-inner + split-K. ksplit grows while the row grid
++    // alone underfills the 128 SMs and nsteps stays divisible.
++    const int nsteps = 27 * CI / 32;
++    int ksplit = 1;
++    while (ksplit < 16 && rowblocks * ksplit < 128 &&
++           nsteps % (ksplit * 2) == 0) {
++        ksplit *= 2;
++    }
++    const dim3 grid(rowblocks, ksplit);
++    if (ksplit > 1) {
++        CUDA_CHECK(cudaMemsetAsync(dst->data, 0, (size_t) N * Co * 4, stream));
++    }
++    const int nt = (Co + 31) / 32;
++
++#define SUBMCONV_TC_LAUNCH(CI_VAL, NT_VAL)                                   \
++    submconv_tc_v13<CI_VAL, NT_VAL><<<grid, threads, smem, stream>>>(        \
++        (const __half *) x->data, (const int *) idx->data,                   \
++        (const __half *) w16->data, (float *) dst->data, N, Co, ksplit)
++
++    switch (CI) {
++        case 64:
++            switch (nt) {
++                case 2: SUBMCONV_TC_LAUNCH(64, 2); break;
++                default: GGML_ABORT("submconv_tc: Ci=64 Co=%d", Co);
++            }
++            break;
++        case 128:
++            switch (nt) {
++                case 2: SUBMCONV_TC_LAUNCH(128, 2); break;
++                case 4: SUBMCONV_TC_LAUNCH(128, 4); break;
++                default: GGML_ABORT("submconv_tc: Ci=128 Co=%d", Co);
++            }
++            break;
++        default:
++            GGML_ABORT("submconv_tc: unsupported Ci=%d", CI);
++    }
++#undef SUBMCONV_TC_LAUNCH
++}
++
++// Generic-custom-op entry: never actually invoked on CUDA (the backend
++// dispatches on the fun tag before calling it); see submconv.cu.
++void ggml_cuda_submconv_tc_fun(ggml_tensor * dst, int ith, int nth, void * userdata) {
++    GGML_UNUSED(dst);
++    GGML_UNUSED(ith);
++    GGML_UNUSED(nth);
++    GGML_UNUSED(userdata);
++    GGML_ABORT("submconv_tc custom op evaluated outside the CUDA backend");
++}
+\ No newline at end of file
+diff --git a/src/ggml-cuda/submconv_tc.cuh b/src/ggml-cuda/submconv_tc.cuh
+new file mode 100644
+index 0000000..c2334b8
+--- /dev/null
++++ b/src/ggml-cuda/submconv_tc.cuh
+@@ -0,0 +1,27 @@
++#pragma once
++
++#include "common.cuh"
++
++// Tensor-core fused submanifold-conv3x3x3 (lev7) for the pi4 DepthRefiner.
++// mma.sync.m16n8k16 f16xf16 -> f32, warp-autonomous cp.async gather.
++// Dispatched from ggml-cuda.cu on GGML_OP_CUSTOM nodes whose
++// op_params.fun == ggml_cuda_submconv_tc_fun; the graph builder only
++// emits this node on the CUDA backend (Co<=128, Ci in {32,64,128}).
++void ggml_cuda_submconv_tc(ggml_backend_cuda_context & ctx, ggml_tensor * dst);
++
++// Tag stored in ggml_custom_op_params.fun by the graph builder.
++void ggml_cuda_submconv_tc_fun(ggml_tensor * dst, int ith, int nth, void * userdata);
++
++// mma.m16n8k16 row.col f32.f16.f16.f32: acc[4] is the C/D fragment
++// (lvalue array — the "+f" constraints need acc[i], not a pointer).
++#define MMA_M16N8K16(acc, a, b) \
++    asm volatile( \
++        "mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 " \
++        "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n" \
++        : "+f"(acc[0]), "+f"(acc[1]), "+f"(acc[2]), "+f"(acc[3]) \
++        : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), \
++          "r"(b[0]), "r"(b[1]))
++
++static __device__ __forceinline__ unsigned smem_u32(const void * p) {
++    return (unsigned) __cvta_generic_to_shared(p);
++}
+\ No newline at end of file

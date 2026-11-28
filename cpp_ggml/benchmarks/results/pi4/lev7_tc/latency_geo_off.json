@@ -1,0 +1,159 @@
+{
+  "cli": "build-cuda/bin/vggt-cli",
+  "model": "pi4",
+  "H": 512,
+  "W": 512,
+  "S": 2,
+  "repeats": 7,
+  "warmup": 2,
+  "tracking": false,
+  "f16_act": false,
+  "entries": {
+    "f16": {
+      "backend": "CUDA0",
+      "inference_ms": {
+        "p50": 317.26,
+        "p95": 319.13,
+        "mean": 317.41
+      },
+      "stage_ms": {
+        "stage1_backbone": 82.5,
+        "stage2_aggregator": 0.0,
+        "stage3_heads": 0.0
+      },
+      "iterations_ms": [
+        317.26,
+        319.13,
+        316.06,
+        317.83,
+        318.44,
+        316.13,
+        317.04
+      ],
+      "samples": [
+        {
+          "backend": "CUDA0",
+          "S": 2,
+          "H": 512,
+          "W": 512,
+          "image_size": 512,
+          "resize_mode": "balanced",
+          "timing_ms": {
+            "load_model": 815.79,
+            "preprocess": 3.83,
+            "build_graphs": 596.47,
+            "inference_total": 317.04,
+            "refiner_build_b": 0.45,
+            "refiner_fill_conv0": 0.0,
+            "refiner_fill_convp": 0.0,
+            "refiner_fill_feat": 0.0,
+            "refiner_fill_pool": 0.0,
+            "refiner_fill_up": 0.0,
+            "refiner_get": 1.0,
+            "refiner_host_idx": 6.73,
+            "refiner_idx_bins": 0.0,
+            "refiner_idx_fill": 2.35,
+            "refiner_idx_lvl0": 0.0,
+            "refiner_idx_pool": 0.0,
+            "refiner_idx_slots": 4.38,
+            "refiner_upload": 0.0,
+            "refiner_upload_cond": 4.63,
+            "stage1_backbone": 82.5,
+            "stage2_point_head": 73.86,
+            "stage3_refiner": 136.86,
+            "write_outputs": 8.99,
+            "end_to_end": 4372.29,
+            "warmup": 2.0,
+            "repeats": 7.0,
+            "inference_p50": 317.26,
+            "inference_p95": 319.13,
+            "inference_mean": 317.41,
+            "stage1_p50": 82.5,
+            "iterations_ms": [
+              317.26,
+              319.13,
+              316.06,
+              317.83,
+              318.44,
+              316.13,
+              317.04
+            ]
+          }
+        }
+      ]
+    },
+    "q8_0": {
+      "backend": "CUDA0",
+      "inference_ms": {
+        "p50": 316.02,
+        "p95": 317.19,
+        "mean": 315.23
+      },
+      "stage_ms": {
+        "stage1_backbone": 83.01,
+        "stage2_aggregator": 0.0,
+        "stage3_heads": 0.0
+      },
+      "iterations_ms": [
+        316.02,
+        316.08,
+        313.31,
+        317.19,
+        314.75,
+        313.02,
+        316.22
+      ],
+      "samples": [
+        {
+          "backend": "CUDA0",
+          "S": 2,
+          "H": 512,
+          "W": 512,
+          "image_size": 512,
+          "resize_mode": "balanced",
+          "timing_ms": {
+            "load_model": 611.24,
+            "preprocess": 3.97,
+            "build_graphs": 335.88,
+            "inference_total": 316.22,
+            "refiner_build_b": 0.4,
+            "refiner_fill_conv0": 0.0,
+            "refiner_fill_convp": 0.0,
+            "refiner_fill_feat": 0.0,
+            "refiner_fill_pool": 0.0,
+            "refiner_fill_up": 0.0,
+            "refiner_get": 0.92,
+            "refiner_host_idx": 6.33,
+            "refiner_idx_bins": 0.0,
+            "refiner_idx_fill": 2.14,
+            "refiner_idx_lvl0": 0.0,
+            "refiner_idx_pool": 0.0,
+            "refiner_idx_slots": 4.18,
+            "refiner_upload": 0.0,
+            "refiner_upload_cond": 2.58,
+            "stage1_backbone": 82.57,
+            "stage2_point_head": 73.93,
+            "stage3_refiner": 138.04,
+            "write_outputs": 9.03,
+            "end_to_end": 3889.81,
+            "warmup": 2.0,
+            "repeats": 7.0,
+            "inference_p50": 316.02,
+            "inference_p95": 317.19,
+            "inference_mean": 315.23,
+            "stage1_p50": 83.01,
+            "iterations_ms": [
+              316.02,
+              316.08,
+              313.31,
+              317.19,
+              314.75,
+              313.02,
+              316.22
+            ]
+          }
+        }
+      ]
+    }
+  }
+}

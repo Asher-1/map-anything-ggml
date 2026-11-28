@@ -1,0 +1,73 @@
+== mapanything f16 build-cpu ==
+  pose_raw         max 0.00117  med_rel 0.00012  (gate med < 0.01)
+  rays             max 0.00001  med_rel 0.00000  (gate med < 0.01)
+  depth            max 0.05412  med_rel 0.00029  (gate med < 0.01)
+  conf             max 0.00006  med_rel 0.00000  (gate med < 0.01)
+  pts3d            max 0.05250  med_rel 0.00028  (gate med < 0.02)
+  GATE: PASS  [mapanything f16]
+== mapanything f16 build-cuda ==
+  pose_raw         max 0.01102  med_rel 0.00098  (gate med < 0.01)
+  rays             max 0.00018  med_rel 0.00002  (gate med < 0.01)
+  depth            max 0.48998  med_rel 0.00028  (gate med < 0.01)
+  conf             max 0.00026  med_rel 0.00001  (gate med < 0.01)
+  pts3d            max 0.48166  med_rel 0.00039  (gate med < 0.02)
+  GATE: PASS  [mapanything f16]
+== mapanything f16 build-vulkan ==
+  pose_raw         max 0.00540  med_rel 0.00054  (gate med < 0.01)
+  rays             max 0.00106  med_rel 0.00010  (gate med < 0.01)
+  depth            max 0.88304  med_rel 0.00181  (gate med < 0.01)
+  conf             max 0.00077  med_rel 0.00002  (gate med < 0.01)
+  pts3d            max 0.85765  med_rel 0.00206  (gate med < 0.02)
+  GATE: PASS  [mapanything f16]
+== mapanything q8_0 build-cpu ==
+  pose_raw         max 0.02137  med_rel 0.00159  (gate med < 0.03)
+  rays             max 0.00172  med_rel 0.00064  (gate med < 0.03)
+  depth            max 1.87293  med_rel 0.00778  (gate med < 0.03)
+  conf             max 0.00253  med_rel 0.00010  (gate med < 0.03)
+  pts3d            max 1.80748  med_rel 0.00444  (gate med < 0.06)
+  GATE: PASS  [mapanything q8_0]
+== mapanything q8_0 build-cuda ==
+  pose_raw         max 0.01001  med_rel 0.00141  (gate med < 0.03)
+  rays             max 0.00171  med_rel 0.00043  (gate med < 0.03)
+  depth            max 2.04304  med_rel 0.00390  (gate med < 0.03)
+  conf             max 0.00325  med_rel 0.00012  (gate med < 0.03)
+  pts3d            max 1.87793  med_rel 0.00629  (gate med < 0.06)
+  GATE: PASS  [mapanything q8_0]
+== mapanything q8_0 build-vulkan ==
+  pose_raw         max 0.01459  med_rel 0.00153  (gate med < 0.03)
+  rays             max 0.00191  med_rel 0.00044  (gate med < 0.03)
+  depth            max 1.60566  med_rel 0.00546  (gate med < 0.03)
+  conf             max 0.00332  med_rel 0.00013  (gate med < 0.03)
+  pts3d            max 1.46603  med_rel 0.00765  (gate med < 0.06)
+  GATE: PASS  [mapanything q8_0]
+#
+# ---- appended 2026-11-28: a SEPARATE run after the 57-cell fleet pass above
+# (gate_matrix_fleet_2026-11-28.log is untouched). mapanything q5_K is the K tier
+# that replaced the retired q6_K the same day; shipped tiers are now 60 cells =
+# 57 fleet + these 3. Same teaser frames and torch refs as the fleet run;
+# thresholds unchanged (scripts/cmp_gate_matrix.py scale q5_K = 6.0 ->
+# depth/rays/conf/pose_raw thr 0.06, pts3d 0.12). Command:
+#   scripts/e2e_gate_matrix.sh mapanything "q5_K"
+# Raw log: results/mapanything/gate_matrix_log_mapanything_q5_K_2026-11-28.txt
+== mapanything q5_K build-cpu ==
+  pose_raw         max 0.09337  med_rel 0.00746  (gate med < 0.06)
+  rays             max 0.00352  med_rel 0.00091  (gate med < 0.06)
+  depth            max 4.03243  med_rel 0.05029  (gate med < 0.06)
+  conf             max 0.01333  med_rel 0.00033  (gate med < 0.06)
+  pts3d            max 3.88082  med_rel 0.04564  (gate med < 0.12)
+  GATE: PASS  [mapanything q5_K]
+== mapanything q5_K build-cuda ==
+  pose_raw         max 0.00791  med_rel 0.00093  (gate med < 0.06)
+  rays             max 0.00155  med_rel 0.00017  (gate med < 0.06)
+  depth            max 2.85636  med_rel 0.02594  (gate med < 0.06)
+  conf             max 0.01501  med_rel 0.00022  (gate med < 0.06)
+  pts3d            max 2.69569  med_rel 0.02522  (gate med < 0.12)
+  GATE: PASS  [mapanything q5_K]
+== mapanything q5_K build-vulkan ==
+  pose_raw         max 0.01448  med_rel 0.00117  (gate med < 0.06)
+  rays             max 0.00270  med_rel 0.00055  (gate med < 0.06)
+  depth            max 3.74349  med_rel 0.04216  (gate med < 0.06)
+  conf             max 0.01156  med_rel 0.00019  (gate med < 0.06)
+  pts3d            max 3.59338  med_rel 0.03957  (gate med < 0.12)
+  GATE: PASS  [mapanything q5_K]
+MATRIX: 3/3 PASS, 0 FAIL (appended cells)

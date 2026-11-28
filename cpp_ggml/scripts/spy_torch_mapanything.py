@@ -2,7 +2,7 @@
 """Dump MapAnything stage tensors for parity debugging against the C++
 builder.
 
-Usage (PYTHONPATH=/tmp/torch_cuda_lib:<repo>):
+Usage (PYTHONPATH=<repo>; python = a CUDA-torch env, e.g. ~/anaconda3/envs/python3.13/bin/python):
   python3 scripts/spy_torch_mapanything.py <frames.bin> <H> <W> <S> <out_dir>
 
 All token-stage dumps are f32 token-major (T, C) per frame batch (B=1);
@@ -22,6 +22,23 @@ import numpy as np
 import torch
 DEV = "cuda" if torch.cuda.is_available() else "cpu"  # CPU-torch
 # fallbacks (plain python3 envs) must still produce a valid reference
+
+# Offline hub guard: uniception's DINOv2 encoder calls torch.hub.load with
+# pretrained=True, downloading a multi-GB backbone checkpoint that the
+# MapAnything HF checkpoint below OVERWRITES in full (from_pretrained
+# loads every encoder weight). Force pretrained=False so the spy works
+# offline; the hub REPO source must still be cached at
+# ~/.cache/torch/hub/facebookresearch_dinov2_main (shallow clone suffices).
+_orig_hub_load = torch.hub.load
+
+
+def _hub_load_no_weights(*a, **k):
+    k["pretrained"] = False
+    k["skip_validation"] = True  # no github API call on the cached repo
+    return _orig_hub_load(*a, **k)
+
+
+torch.hub.load = _hub_load_no_weights
 
 
 REPO = Path(__file__).resolve().parent.parent.parent

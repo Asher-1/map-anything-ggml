@@ -49,6 +49,24 @@ struct RuntimeOptions {
     // flash path is already F32-exact, so the flag is a no-op there. Off by
     // default.
     bool f32_accuracy = false;
+    // Pi4 encoder F16 activations (CUDA only): the 24-block encoder stack
+    // runs with F16 activations end-to-end (one cast in after patch_embed,
+    // one cast out after enc.projection; norm/GN keep F32 accumulation via
+    // ggml patch 0005, flash-attn K/V are F16 anyway). No per-call casts:
+    // small weights are cast once per build and cached. Off by default —
+    // the existing gates stay bit-identical; the F16 noise floor needs its
+    // own gate calibration. No-op on CPU and for other models.
+    bool f16_activations = false;
+    // Pi4 tracking: build the motion decoder (8 frame/global steps over the
+    // geometry-decoder initial/readout tokens) and export its patch tokens
+    // through VGGTOutputs::motion_tokens. Off by default — the official
+    // model only runs motion when query_frame is given, and the geometry
+    // path must stay bit-identical for the existing gates.
+    bool tracking = false;
+    // Pi4 tracking query frame: the frame whose pixels are tracked across
+    // all frames (official query_frame; the head's reference frame). The
+    // head runs in rotated order (s+q)%S and outputs are restored.
+    int query_frame = 0;
 };
 
 struct VGGTOutputs {
@@ -80,6 +98,23 @@ struct VGGTOutputs {
     // L2-normalized language-aligned embedding {2048} read out of the
     // final cached layer (empty when the GGUF carries no text head)
     std::vector<float> text_embedding;
+    // Pi4 tracking (RuntimeOptions::tracking): motion-decoder patch tokens
+    // {C, P, S} f32 in ggml ne0-fast layout (flat addr = c + C*(p + P*s)),
+    // i.e. the readout output minus the 5 register tokens. Empty otherwise.
+    std::vector<float> motion_tokens;
+    // Pi4 tracking head outputs (empty unless tracking): tracks_2d pixel
+    // coordinates {S, H, W, 2} (x, y) in the FULL-resolution grid, relative
+    // to the query frame; visibility / tracking confidence {S, H, W} are
+    // sigmoid PROBABILITIES (the official prediction convention).
+    std::vector<float> tracks;           // {S, H, W, 2}
+    std::vector<float> visibility;       // {S, H, W} probabilities
+    std::vector<float> track_conf;       // {S, H, W} probabilities
+    // Pi4 motion mask + lifted tracks (empty unless tracking):
+    // dynamic_mask {S, H, W} sigmoid probabilities; tracks_3d {S, H, W, 3}
+    // metric world points sampled at the track coordinates, NaN outside
+    // the frame (the official lift_tracks convention).
+    std::vector<float> dynamic_mask;     // {S, H, W} probabilities
+    std::vector<float> tracks_3d;        // {S, H, W, 3} metric, NaN-padded
     // Token-consumer support (RuntimeOptions::expose_tokens): the
     // aggregator's cached-layer outputs {2*embed_dim, Nagg, S} f32, appended
     // per layer in cached_layer_idx order (each block contiguous, ne[0]
@@ -137,6 +172,7 @@ class VGGTRuntime {
     struct Pi3XImpl;
     struct MapAnythingImpl;
     struct Dust3rImpl;
+    struct Pi4Impl;
 
    private:
     std::unique_ptr<Impl> impl_;

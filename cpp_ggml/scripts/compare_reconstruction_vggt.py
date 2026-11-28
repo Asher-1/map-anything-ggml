@@ -10,7 +10,7 @@ window / inputs / metric code.  vggt-1b contract:
 Alignment/protocol identical to the pi3-family script (avg_dis scale
 alignment, view0-frame clouds via the model's own poses, same metrics).
 
-Usage (PYTHONPATH=/tmp/torch_cuda_lib:<repo>):
+Usage (PYTHONPATH=<repo>; python = a CUDA-torch env, e.g. ~/anaconda3/envs/python3.13/bin/python):
   python3 scripts/compare_reconstruction_vggt.py \
       --data-root <...>/eth3d --metadata-dir <...>/metadata [--scene courtyard]
 """
@@ -42,7 +42,8 @@ from compare_reconstruction_pi3x import (  # noqa: E402  shared plotters
     chart_cloud, chart_depth, chart_metrics, parse_official_md,
 )
 
-QUANTS = ["f16", "q8_0", "q5_K"]  # q6_K excluded: weakest tier for vggt-1b
+QUANTS = ["f16", "q8_0"]  # q5_K retired 2026-11-28 (best pointmaps/ATE,
+# worst depth/AUC@5/rotation); q6_K was never shipped for vggt-1b
 
 
 @contextmanager
@@ -63,7 +64,13 @@ def pose9_to_se3(row):
 
 def run_torch_vggt1b(imgs_f):
     import gc
-    sys.path.insert(0, "/tmp/vggt-src")
+    import os
+    # official VGGT sources: repo-local clone, $VGGT_SRC, legacy /tmp location
+    # (the same candidate order dump_torch_vggt.py uses)
+    src = next(p for p in (CPP / "third_party" / "vggt-src",
+                           Path(os.environ.get("VGGT_SRC", "")),
+                           Path("/tmp/vggt-src")) if p and p.is_dir())
+    sys.path.insert(0, str(src))
     from vggt.models.vggt import VGGT
     m = VGGT().eval().requires_grad_(False)
     sd = torch.load(str(CPP / "models/pytorch/vggt1b/model.pt"),

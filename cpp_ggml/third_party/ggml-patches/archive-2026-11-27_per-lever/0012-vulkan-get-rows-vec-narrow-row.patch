@@ -1,0 +1,143 @@
+diff --git a/src/ggml-vulkan/ggml-vulkan.cpp b/src/ggml-vulkan/ggml-vulkan.cpp
+index 90f568e..ebf2736 100644
+--- a/src/ggml-vulkan/ggml-vulkan.cpp
++++ b/src/ggml-vulkan/ggml-vulkan.cpp
+@@ -990,6 +990,9 @@ struct vk_device_struct {
+     vk_pipeline pipeline_mul_mat_vec_nc_f16_f32;
+     vk_pipeline pipeline_get_rows[GGML_TYPE_COUNT];
+     vk_pipeline pipeline_get_rows_f32[GGML_TYPE_COUNT];
++    // flat 16B-chunk gather for contiguous same-type rows (narrow-row fix)
++    vk_pipeline pipeline_get_rows_vec_f16;
++    vk_pipeline pipeline_get_rows_vec_f32;
+     vk_pipeline pipeline_get_rows_back_f32;
+     vk_pipeline pipeline_acc_f32;
+     vk_pipeline pipeline_set_f32;
+@@ -5747,6 +5750,9 @@ static void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
+     ggml_vk_create_pipeline(device, device->pipeline_get_rows[GGML_TYPE_NVFP4],   "get_rows_nvfp4",   get_rows_nvfp4_len,   get_rows_nvfp4_data,   "main", 3, sizeof(vk_op_binary_push_constants), {1024, 1, 1}, {}, 1);
+     ggml_vk_create_pipeline(device, device->pipeline_get_rows[GGML_TYPE_I32],     "get_rows_i32",     get_rows_i32_len,     get_rows_i32_data,     "main", 3, sizeof(vk_op_binary_push_constants), {1024, 1, 1}, {}, 1);
+ 
++    ggml_vk_create_pipeline(device, device->pipeline_get_rows_vec_f16, "get_rows_vec_f16", get_rows_vec_f16_len, get_rows_vec_f16_data, "main", 3, sizeof(vk_op_binary_push_constants), {512, 1, 1}, {}, 1);
++    ggml_vk_create_pipeline(device, device->pipeline_get_rows_vec_f32, "get_rows_vec_f32", get_rows_vec_f32_len, get_rows_vec_f32_data, "main", 3, sizeof(vk_op_binary_push_constants), {512, 1, 1}, {}, 1);
++
+     ggml_vk_create_pipeline(device, device->pipeline_get_rows_f32[GGML_TYPE_F32 ], "get_rows_f32_f32",  get_rows_f32_f32_len,  get_rows_f32_f32_data,  "main", 3, sizeof(vk_op_binary_push_constants), { 512, 1, 1}, {}, 1);
+     ggml_vk_create_pipeline(device, device->pipeline_get_rows_f32[GGML_TYPE_F16 ], "get_rows_f16_f32",  get_rows_f16_f32_len,  get_rows_f16_f32_data,  "main", 3, sizeof(vk_op_binary_push_constants), { 512, 1, 1}, {}, 1);
+     ggml_vk_create_pipeline(device, device->pipeline_get_rows_f32[GGML_TYPE_BF16], "get_rows_bf16_f32", get_rows_bf16_f32_len, get_rows_bf16_f32_data, "main", 3, sizeof(vk_op_binary_push_constants), { 512, 1, 1}, {}, 1);
+@@ -11580,6 +11586,20 @@ static vk_pipeline ggml_vk_op_get_pipeline(ggml_backend_vk_context * ctx, const
+             GGML_ASSERT(dst->type == GGML_TYPE_I32);
+             return ctx->device->pipeline_get_rows[src0->type];
+         }
++        // flat 16B-chunk path: contiguous same-type rows, 16B-aligned, 2D idx
++        // MAPGGML_NO_GET_ROWS_VEC=1 forces the scalar path (same-binary A/B)
++        static const bool no_get_rows_vec = getenv("MAPGGML_NO_GET_ROWS_VEC") != nullptr;
++        if (!no_get_rows_vec &&
++            src0->type == dst->type &&
++            (src0->type == GGML_TYPE_F16 || src0->type == GGML_TYPE_F32) &&
++            src1->ne[1] == 1 && src1->ne[2] == 1 && src1->ne[3] == 1 &&
++            ggml_is_contiguous(src0) && ggml_is_contiguous(dst) &&
++            (src0->ne[0] * ggml_type_size(src0->type)) % 16 == 0 &&
++            get_misalign_bytes(ctx, src0) % 16 == 0 &&
++            get_misalign_bytes(ctx, dst) % 16 == 0) {
++            return src0->type == GGML_TYPE_F16 ? ctx->device->pipeline_get_rows_vec_f16
++                                               : ctx->device->pipeline_get_rows_vec_f32;
++        }
+         if (dst->type == GGML_TYPE_F16) {
+             return ctx->device->pipeline_get_rows[src0->type];
+         }
+@@ -12558,9 +12578,18 @@ static void ggml_vk_op_f32(ggml_backend_vk_context * ctx, vk_context& subctx, co
+ 
+         } break;
+     case GGML_OP_GET_ROWS:
+-        elements = { (uint32_t)ne00, (uint32_t)ne10, (uint32_t)(ne11 * ne12) };
+-        elements[1] = std::min(elements[1], ctx->device->properties.limits.maxComputeWorkGroupCount[1]);
+-        elements[2] = std::min(elements[2], ctx->device->properties.limits.maxComputeWorkGroupCount[2]);
++        if (pipeline == ctx->device->pipeline_get_rows_vec_f16 ||
++            pipeline == ctx->device->pipeline_get_rows_vec_f32) {
++            // flat mapping: x covers rows * 16B-chunks-per-row (grid-strided)
++            const uint32_t vecc = pipeline == ctx->device->pipeline_get_rows_vec_f16 ? 8u : 4u;
++            elements = { (uint32_t)(ne10 * (ne00 / vecc)), 1, (uint32_t)(ne11 * ne12) };
++            elements[0] = std::min(elements[0], 65535u * 512u);
++            elements[2] = std::min(elements[2], ctx->device->properties.limits.maxComputeWorkGroupCount[2]);
++        } else {
++            elements = { (uint32_t)ne00, (uint32_t)ne10, (uint32_t)(ne11 * ne12) };
++            elements[1] = std::min(elements[1], ctx->device->properties.limits.maxComputeWorkGroupCount[1]);
++            elements[2] = std::min(elements[2], ctx->device->properties.limits.maxComputeWorkGroupCount[2]);
++        }
+         break;
+     case GGML_OP_GET_ROWS_BACK:
+         elements = { (uint32_t)dst->ne[0], (uint32_t)dst->ne[1], 1 };
+diff --git a/src/ggml-vulkan/vulkan-shaders/get_rows_vec.comp b/src/ggml-vulkan/vulkan-shaders/get_rows_vec.comp
+new file mode 100644
+index 0000000..44c6b74
+--- /dev/null
++++ b/src/ggml-vulkan/vulkan-shaders/get_rows_vec.comp
+@@ -0,0 +1,54 @@
++#version 450
++
++#include "types.glsl"
++#include "generic_binary_head.glsl"
++
++// lev12 lever B: flat 16-byte-chunk gather for contiguous same-type rows.
++// The scalar get_rows.comp maps local_size_x=512 onto ne00 columns; narrow
++// rows (pi4 refiner C=32..128) leave 75-94% of lanes idle and move only
++// 2-4B per active lane. Here the x dimension covers rows*chunks-per-row
++// densely and every lane copies one uvec4 (16B). Selected only when rows
++// are contiguous and 16B-aligned (see ggml_vk_op_get_pipeline); the scalar
++// path remains the fallback for every other layout.
++
++// aliased 16B views of the same descriptors (same idiom as A_TYPE_PACKED16)
++layout (binding = 0) readonly buffer A_VEC { uvec4 data_a_vec[]; };
++layout (binding = 2) writeonly buffer D_VEC { uvec4 data_d_vec[]; };
++
++layout(local_size_x = 512, local_size_y = 1, local_size_z = 1) in;
++
++#if defined(DATA_A_F16)
++#define ES 2
++#define VECC 8
++#else
++#define ES 4
++#define VECC 4
++#endif
++
++void main() {
++    const uint vpr   = p.ne00 / VECC;        // 16B chunks per row
++    const uint a_row = p.nb01 * ES / 16;     // row strides in uvec4 units
++    const uint d_row = p.nb21 * ES / 16;
++    const uint a_off = get_aoffset() * ES / 16;
++    const uint d_off = get_doffset() * ES / 16;
++
++    uint gid_z = gl_GlobalInvocationID.z;
++    while (gid_z < p.ne11 * p.ne12) {
++        const uint i11 = gid_z / p.ne12;
++        const uint i12 = gid_z % p.ne12;
++        const uint a_z = a_off + i11*p.nb02*ES/16 + i12*p.nb03*ES/16;
++        const uint d_z = d_off + i11*p.nb22*ES/16 + i12*p.nb23*ES/16;
++        const uint b_z = get_boffset() + i11*p.nb11 + i12*p.nb12;
++
++        const uint total = p.ne10 * vpr;
++        uint fid = gl_GlobalInvocationID.x;
++        while (fid < total) {
++            const uint r = fid / vpr;
++            const uint v = fid - r * vpr;
++            const uint i01 = data_b[b_z + r*p.nb10];
++            data_d_vec[d_z + r*d_row + v] = data_a_vec[a_z + i01*a_row + v];
++            fid += gl_NumWorkGroups.x * gl_WorkGroupSize.x;
++        }
++        gid_z += gl_WorkGroupSize.z * gl_NumWorkGroups.z;
++    }
++}
+\ No newline at end of file
+diff --git a/src/ggml-vulkan/vulkan-shaders/vulkan-shaders-gen.cpp b/src/ggml-vulkan/vulkan-shaders/vulkan-shaders-gen.cpp
+index 634ae99..ce25740 100644
+--- a/src/ggml-vulkan/vulkan-shaders/vulkan-shaders-gen.cpp
++++ b/src/ggml-vulkan/vulkan-shaders/vulkan-shaders-gen.cpp
+@@ -839,6 +839,10 @@ void process_shaders() {
+ 
+     string_to_spv("get_rows_i32", "get_rows.comp", {{"TEMP_TYPE", "uint"}, {"A_TYPE", "uint"}, {"B_TYPE", "int"}, {"D_TYPE", "uint"}});
+ 
++    // flat 16B-chunk gather for contiguous same-type rows (narrow-row fix)
++    string_to_spv("get_rows_vec_f16", "get_rows_vec.comp", merge_maps(base_dict, {{"TEMP_TYPE", "FLOAT_TYPE"}, {"DATA_A_F16", "1"}, {"B_TYPE", "int"}, {"D_TYPE", "float16_t"}}));
++    string_to_spv("get_rows_vec_f32", "get_rows_vec.comp", merge_maps(base_dict, {{"TEMP_TYPE", "FLOAT_TYPE"}, {"DATA_A_F32", "1"}, {"B_TYPE", "int"}, {"D_TYPE", "float"}}));
++
+     string_to_spv("mul_mat_vec_p021_f16_f32_subgroup_add", "mul_mat_vec_p021.comp", {{"A_TYPE", "float16_t"}, {"A_TYPEV4", "f16vec4"}, {"B_TYPE", "float"}, {"B_TYPEV4", "vec4"}, {"D_TYPE", "float"}, {"USE_SUBGROUP_ADD", "1"}});
+     string_to_spv("mul_mat_vec_p021_f16_f32",              "mul_mat_vec_p021.comp", {{"A_TYPE", "float16_t"}, {"A_TYPEV4", "f16vec4"}, {"B_TYPE", "float"}, {"B_TYPEV4", "vec4"}, {"D_TYPE", "float"}});
+     string_to_spv("mul_mat_vec_nc_f16_f32", "mul_mat_vec_nc.comp", {{"A_TYPE", "float16_t"}, {"A_TYPEV4", "f16vec4"}, {"B_TYPE", "float"}, {"B_TYPEV4", "vec4"}, {"D_TYPE", "float"}});

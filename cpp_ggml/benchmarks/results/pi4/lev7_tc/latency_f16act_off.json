@@ -1,0 +1,86 @@
+{
+  "cli": "build-cuda/bin/vggt-cli",
+  "model": "pi4",
+  "H": 512,
+  "W": 512,
+  "S": 2,
+  "repeats": 7,
+  "warmup": 2,
+  "tracking": false,
+  "f16_act": true,
+  "entries": {
+    "f16": {
+      "backend": "CUDA0",
+      "inference_ms": {
+        "p50": 315.77,
+        "p95": 317.99,
+        "mean": 315.71
+      },
+      "stage_ms": {
+        "stage1_backbone": 78.08,
+        "stage2_aggregator": 0.0,
+        "stage3_heads": 0.0
+      },
+      "iterations_ms": [
+        317.02,
+        317.99,
+        315.77,
+        316.89,
+        315.26,
+        312.03,
+        315.01
+      ],
+      "samples": [
+        {
+          "backend": "CUDA0",
+          "S": 2,
+          "H": 512,
+          "W": 512,
+          "image_size": 512,
+          "resize_mode": "balanced",
+          "timing_ms": {
+            "load_model": 824.08,
+            "preprocess": 3.92,
+            "build_graphs": 618.4,
+            "inference_total": 315.01,
+            "refiner_build_b": 0.41,
+            "refiner_fill_conv0": 0.0,
+            "refiner_fill_convp": 0.0,
+            "refiner_fill_feat": 0.0,
+            "refiner_fill_pool": 0.0,
+            "refiner_fill_up": 0.0,
+            "refiner_get": 1.03,
+            "refiner_host_idx": 6.77,
+            "refiner_idx_bins": 0.0,
+            "refiner_idx_fill": 2.28,
+            "refiner_idx_lvl0": 0.0,
+            "refiner_idx_pool": 0.0,
+            "refiner_idx_slots": 4.49,
+            "refiner_upload": 0.0,
+            "refiner_upload_cond": 2.76,
+            "stage1_backbone": 77.64,
+            "stage2_point_head": 67.07,
+            "stage3_refiner": 147.63,
+            "write_outputs": 8.65,
+            "end_to_end": 4405.94,
+            "warmup": 2.0,
+            "repeats": 7.0,
+            "inference_p50": 315.77,
+            "inference_p95": 317.99,
+            "inference_mean": 315.71,
+            "stage1_p50": 78.08,
+            "iterations_ms": [
+              317.02,
+              317.99,
+              315.77,
+              316.89,
+              315.26,
+              312.03,
+              315.01
+            ]
+          }
+        }
+      ]
+    }
+  }
+}

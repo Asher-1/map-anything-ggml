@@ -1,5 +1,6 @@
-# ETH3D official-protocol evaluation matrix — all model versions x PyTorch-CUDA baseline
+# ETH3D official-protocol evaluation matrix — vggt-omega model versions x PyTorch-CUDA baseline
 
+- Data date 2026-11-27 — every table re-measured on the current binary (`scripts/rerun_eval_matrix.sh`)
 - Protocol: MapAnything ETH3D (avg_dis scale normalization · view0 frame · 13 windows x 2 views)
 - Resolution: 512 model 512x336 / 416 model 416x272 / 256-text model 256x176 (each model's official 1:1.52 AR setting)
 - One metric implementation (mapanything.utils.metrics + this script's extension columns) feeds both runtimes' outputs
@@ -8,58 +9,102 @@
 
 ## Depth (normalized z-depth)
 
-| metric | PyTorch-CUDA 512 (official) | ggml CUDA 512 f16 | ggml CUDA 512 q8_0 | ggml CUDA 512 q5_K | PyTorch-CUDA 416-reproduce (official) | ggml CUDA 416 f16 | ggml CUDA 416 q8_0 | ggml CUDA 416 q5_K | PyTorch-CUDA 256-text (official) | ggml CUDA 256-text f16 | ggml CUDA 256-text q8_0 | ggml CUDA 256-text q5_K |
-|------|------|------|------|------|------|------|------|------|------|------|------|------|
-| AbsRel | 0.01116 | 0.01107 | 0.01097 | 0.01141 | 0.01698 | 0.01682 | 0.01687 | 0.01725 | 0.02546 | 0.02547 | 0.02536 | 0.02603 |
-| SqRel | 0.00087 | 0.00090 | 0.00092 | 0.00101 | 0.00352 | 0.00325 | 0.00389 | 0.00269 | 0.00198 | 0.00197 | 0.00198 | 0.00204 |
-| RMSE | 0.02436 | 0.02455 | 0.02468 | 0.02582 | 0.03676 | 0.03622 | 0.03753 | 0.03580 | 0.04579 | 0.04573 | 0.04598 | 0.04644 |
-| RMSE-log | 0.01988 | 0.01992 | 0.01985 | 0.02012 | 0.02863 | 0.02839 | 0.02858 | 0.02898 | 0.04032 | 0.04031 | 0.04013 | 0.04086 |
-| d1 | 0.99884 | 0.99883 | 0.99883 | 0.99893 | 0.99822 | 0.99822 | 0.99824 | 0.99821 | 0.99594 | 0.99595 | 0.99602 | 0.99566 |
-| d2 | 0.99969 | 0.99968 | 0.99969 | 0.99970 | 0.99960 | 0.99959 | 0.99958 | 0.99957 | 0.99884 | 0.99886 | 0.99887 | 0.99883 |
-| d3 | 0.99990 | 0.99991 | 0.99991 | 0.99993 | 0.99987 | 0.99988 | 0.99987 | 0.99987 | 0.99972 | 0.99973 | 0.99974 | 0.99975 |
+| variant | tier | AbsRel | SqRel | RMSE | RMSE-log | d1 | d2 | d3 |
+|---|---|---|---|---|---|---|---|---|
+| 512 model 512x336 | torch | 0.01109 | 0.00091 | 0.02457 | 0.01981 | 0.99883 | 0.99969 | 0.99991 |
+| 512 model 512x336 | f16 | 0.01107 | 0.00087 | 0.02436 | 0.01985 | 0.99883 | 0.99969 | 0.99991 |
+| 512 model 512x336 | q8_0 | 0.01097 | 0.00088 | 0.02434 | 0.01970 | 0.99882 | 0.99970 | 0.99991 |
+| 512 model 512x336 | q6_K | 0.01112 | 0.00088 | 0.02479 | 0.01998 | 0.99882 | 0.99969 | 0.99989 |
+| 416-reproduce 416x272 | torch | 0.01692 | 0.00350 | 0.03656 | 0.02851 | 0.99822 | 0.99960 | 0.99988 |
+| 416-reproduce 416x272 | f16 | 0.01685 | 0.00359 | 0.03671 | 0.02846 | 0.99822 | 0.99959 | 0.99987 |
+| 416-reproduce 416x272 | q8_0 | 0.01701 | 0.00355 | 0.03701 | 0.02858 | 0.99826 | 0.99958 | 0.99988 |
+| 416-reproduce 416x272 | q6_K | 0.01705 | 0.00242 | 0.03521 | 0.02838 | 0.99821 | 0.99959 | 0.99986 |
+| 256-text 256x176 | torch | 0.02535 | 0.00197 | 0.04578 | 0.04017 | 0.99602 | 0.99886 | 0.99972 |
+| 256-text 256x176 | f16 | 0.02547 | 0.00197 | 0.04582 | 0.04026 | 0.99601 | 0.99885 | 0.99973 |
+| 256-text 256x176 | q8_0 | 0.02541 | 0.00197 | 0.04602 | 0.04016 | 0.99602 | 0.99887 | 0.99973 |
+| 256-text 256x176 | q6_K | 0.02559 | 0.00196 | 0.04568 | 0.04038 | 0.99596 | 0.99887 | 0.99973 |
 
 ## Pose (view0-frame relative pose)
 
-| metric | PyTorch-CUDA 512 (official) | ggml CUDA 512 f16 | ggml CUDA 512 q8_0 | ggml CUDA 512 q5_K | PyTorch-CUDA 416-reproduce (official) | ggml CUDA 416 f16 | ggml CUDA 416 q8_0 | ggml CUDA 416 q5_K | PyTorch-CUDA 256-text (official) | ggml CUDA 256-text f16 | ggml CUDA 256-text q8_0 | ggml CUDA 256-text q5_K |
-|------|------|------|------|------|------|------|------|------|------|------|------|------|
-| rot_err_deg | 44.89712 | 44.90768 | 44.91327 | 44.95096 | 45.03242 | 45.03891 | 44.98942 | 45.01011 | 44.97632 | 44.99380 | 44.99783 | 44.99637 |
-| center_err | 1.15240 | 1.15237 | 1.15237 | 1.15433 | 1.13368 | 1.13384 | 1.13363 | 1.13644 | 1.14295 | 1.14294 | 1.14366 | 1.14460 |
-| ATE | 0.85909 | 0.85909 | 0.85914 | 0.85776 | 0.88203 | 0.88183 | 0.88223 | 0.88118 | 0.86954 | 0.86947 | 0.86916 | 0.86930 |
+| variant | tier | rot_err_deg | center_err | ATE |
+|---|---|---|---|---|
+| 512 model 512x336 | torch | 44.90265 | 1.15244 | 0.85910 |
+| 512 model 512x336 | f16 | 44.90559 | 1.15243 | 0.85909 |
+| 512 model 512x336 | q8_0 | 44.89467 | 1.15206 | 0.85950 |
+| 512 model 512x336 | q6_K | 44.84714 | 1.15332 | 0.85832 |
+| 416-reproduce 416x272 | torch | 45.03194 | 1.13357 | 0.88216 |
+| 416-reproduce 416x272 | f16 | 45.04371 | 1.13379 | 0.88189 |
+| 416-reproduce 416x272 | q8_0 | 44.99553 | 1.13353 | 0.88227 |
+| 416-reproduce 416x272 | q6_K | 44.81637 | 1.13387 | 0.88249 |
+| 256-text 256x176 | torch | 44.97124 | 1.14296 | 0.86969 |
+| 256-text 256x176 | f16 | 44.99889 | 1.14292 | 0.86946 |
+| 256-text 256x176 | q8_0 | 44.98583 | 1.14355 | 0.86935 |
+| 256-text 256x176 | q6_K | 44.98114 | 1.14347 | 0.86937 |
 
 ## Pose AUC
 
-| metric | PyTorch-CUDA 512 (official) | ggml CUDA 512 f16 | ggml CUDA 512 q8_0 | ggml CUDA 512 q5_K | PyTorch-CUDA 416-reproduce (official) | ggml CUDA 416 f16 | ggml CUDA 416 q8_0 | ggml CUDA 416 q5_K | PyTorch-CUDA 256-text (official) | ggml CUDA 256-text f16 | ggml CUDA 256-text q8_0 | ggml CUDA 256-text q5_K |
-|------|------|------|------|------|------|------|------|------|------|------|------|------|
-| AUC@1 | 0.00000 | 0.00000 | 0.00000 | 0.00000 | 0.00000 | 0.00000 | 0.00000 | 0.00000 | 0.00000 | 0.00000 | 0.00000 | 0.00000 |
-| AUC@5 | 0.07692 | 0.07692 | 0.07692 | 0.06154 | 0.06154 | 0.06154 | 0.06154 | 0.06154 | 0.06154 | 0.07692 | 0.06154 | 0.07692 |
-| AUC@15 | 0.12821 | 0.12821 | 0.12821 | 0.12308 | 0.12308 | 0.12308 | 0.12308 | 0.12308 | 0.12308 | 0.12821 | 0.12308 | 0.12821 |
-| AUC@30 | 0.17180 | 0.17180 | 0.17180 | 0.16667 | 0.16923 | 0.16923 | 0.16923 | 0.16923 | 0.16923 | 0.17180 | 0.16923 | 0.17180 |
+| variant | tier | AUC@1 | AUC@5 | AUC@15 | AUC@30 |
+|---|---|---|---|---|---|
+| 512 model 512x336 | torch | 0.00000 | 0.07692 | 0.12821 | 0.17180 |
+| 512 model 512x336 | f16 | 0.00000 | 0.07692 | 0.12821 | 0.17180 |
+| 512 model 512x336 | q8_0 | 0.00000 | 0.07692 | 0.12821 | 0.17180 |
+| 512 model 512x336 | q6_K | 0.00000 | 0.06154 | 0.12308 | 0.16923 |
+| 416-reproduce 416x272 | torch | 0.00000 | 0.06154 | 0.12308 | 0.16923 |
+| 416-reproduce 416x272 | f16 | 0.00000 | 0.06154 | 0.12308 | 0.16923 |
+| 416-reproduce 416x272 | q8_0 | 0.00000 | 0.06154 | 0.12308 | 0.16667 |
+| 416-reproduce 416x272 | q6_K | 0.00000 | 0.07692 | 0.12821 | 0.17180 |
+| 256-text 256x176 | torch | 0.00000 | 0.07692 | 0.12821 | 0.17180 |
+| 256-text 256x176 | f16 | 0.00000 | 0.07692 | 0.12821 | 0.17180 |
+| 256-text 256x176 | q8_0 | 0.00000 | 0.06154 | 0.12308 | 0.16923 |
+| 256-text 256x176 | q6_K | 0.00000 | 0.06154 | 0.12308 | 0.16923 |
 
 ## Point cloud (camera-frame Chamfer family)
 
-| metric | PyTorch-CUDA 512 (official) | ggml CUDA 512 f16 | ggml CUDA 512 q8_0 | ggml CUDA 512 q5_K | PyTorch-CUDA 416-reproduce (official) | ggml CUDA 416 f16 | ggml CUDA 416 q8_0 | ggml CUDA 416 q5_K | PyTorch-CUDA 256-text (official) | ggml CUDA 256-text f16 | ggml CUDA 256-text q8_0 | ggml CUDA 256-text q5_K |
-|------|------|------|------|------|------|------|------|------|------|------|------|------|
-| chamfer | 0.05831 | 0.05850 | 0.05793 | 0.05991 | 0.07726 | 0.07749 | 0.07710 | 0.07918 | 0.06217 | 0.06213 | 0.06212 | 0.06267 |
-| accuracy | 0.00724 | 0.00715 | 0.00712 | 0.00735 | 0.00947 | 0.00942 | 0.00954 | 0.00965 | 0.01364 | 0.01365 | 0.01364 | 0.01368 |
-| completeness | 0.10938 | 0.10986 | 0.10875 | 0.11248 | 0.14504 | 0.14556 | 0.14465 | 0.14872 | 0.11071 | 0.11061 | 0.11061 | 0.11166 |
-| fscore | 0.92110 | 0.92120 | 0.92111 | 0.92116 | 0.91260 | 0.91266 | 0.91258 | 0.91254 | 0.90092 | 0.90072 | 0.90052 | 0.90106 |
+| variant | tier | chamfer | accuracy | completeness | fscore |
+|---|---|---|---|---|---|
+| 512 model 512x336 | torch | 0.05837 | 0.00717 | 0.10957 | 0.92118 |
+| 512 model 512x336 | f16 | 0.05835 | 0.00718 | 0.10953 | 0.92127 |
+| 512 model 512x336 | q8_0 | 0.05804 | 0.00717 | 0.10892 | 0.92097 |
+| 512 model 512x336 | q6_K | 0.05743 | 0.00726 | 0.10760 | 0.91981 |
+| 416-reproduce 416x272 | torch | 0.07751 | 0.00946 | 0.14555 | 0.91305 |
+| 416-reproduce 416x272 | f16 | 0.07718 | 0.00947 | 0.14489 | 0.91280 |
+| 416-reproduce 416x272 | q8_0 | 0.07706 | 0.00960 | 0.14452 | 0.91267 |
+| 416-reproduce 416x272 | q6_K | 0.07871 | 0.00971 | 0.14772 | 0.91233 |
+| 256-text 256x176 | torch | 0.06201 | 0.01358 | 0.11043 | 0.90122 |
+| 256-text 256x176 | f16 | 0.06250 | 0.01368 | 0.11130 | 0.90093 |
+| 256-text 256x176 | q8_0 | 0.06239 | 0.01375 | 0.11103 | 0.90053 |
+| 256-text 256x176 | q6_K | 0.06194 | 0.01381 | 0.11008 | 0.90104 |
 
 ## Intrinsics (FOV/f)
 
-| metric | PyTorch-CUDA 512 (official) | ggml CUDA 512 f16 | ggml CUDA 512 q8_0 | ggml CUDA 512 q5_K | PyTorch-CUDA 416-reproduce (official) | ggml CUDA 416 f16 | ggml CUDA 416 q8_0 | ggml CUDA 416 q5_K | PyTorch-CUDA 256-text (official) | ggml CUDA 256-text f16 | ggml CUDA 256-text q8_0 | ggml CUDA 256-text q5_K |
-|------|------|------|------|------|------|------|------|------|------|------|------|------|
-| fov_err_deg | 1.98721 | 2.02710 | 1.99418 | 2.17232 | 1.65926 | 1.67703 | 1.68651 | 2.10694 | 3.14137 | 3.08371 | 3.27989 | 3.02822 |
-| fov_x_err_deg | 1.91159 | 1.95540 | 1.93656 | 2.10323 | 1.49150 | 1.50750 | 1.53474 | 1.91646 | 3.05475 | 3.02345 | 3.41648 | 3.35052 |
-| fov_y_err_deg | 2.06282 | 2.09880 | 2.05180 | 2.24140 | 1.82703 | 1.84655 | 1.83828 | 2.29741 | 3.22799 | 3.14396 | 3.14331 | 2.70593 |
-| fx_err | 0.03441 | 0.03520 | 0.03485 | 0.03803 | 0.02668 | 0.02698 | 0.02741 | 0.03433 | 0.05631 | 0.05570 | 0.06305 | 0.06174 |
-| fy_err | 0.04341 | 0.04419 | 0.04306 | 0.04733 | 0.03820 | 0.03865 | 0.03827 | 0.04816 | 0.06798 | 0.06609 | 0.06609 | 0.05656 |
+| variant | tier | fov_err_deg | fov_x_err_deg | fov_y_err_deg | fx_err | fy_err |
+|---|---|---|---|---|---|---|
+| 512 model 512x336 | torch | 1.96979 | 1.89300 | 2.04657 | 0.03406 | 0.04302 |
+| 512 model 512x336 | f16 | 1.99250 | 1.91358 | 2.07141 | 0.03443 | 0.04358 |
+| 512 model 512x336 | q8_0 | 2.02595 | 1.96979 | 2.08210 | 0.03546 | 0.04371 |
+| 512 model 512x336 | q6_K | 1.84810 | 1.87232 | 1.82389 | 0.03361 | 0.03807 |
+| 416-reproduce 416x272 | torch | 1.68087 | 1.51751 | 1.84424 | 0.02714 | 0.03857 |
+| 416-reproduce 416x272 | f16 | 1.68804 | 1.51072 | 1.86536 | 0.02700 | 0.03896 |
+| 416-reproduce 416x272 | q8_0 | 1.65135 | 1.49000 | 1.81269 | 0.02655 | 0.03764 |
+| 416-reproduce 416x272 | q6_K | 1.78688 | 1.64303 | 1.93072 | 0.02940 | 0.04032 |
+| 256-text 256x176 | torch | 3.11651 | 3.04047 | 3.19254 | 0.05604 | 0.06716 |
+| 256-text 256x176 | f16 | 3.08738 | 3.02165 | 3.15311 | 0.05565 | 0.06628 |
+| 256-text 256x176 | q8_0 | 3.25104 | 3.36158 | 3.14049 | 0.06199 | 0.06611 |
+| 256-text 256x176 | q6_K | 2.92584 | 2.79286 | 3.05881 | 0.05135 | 0.06431 |
 
 ## Dual-runtime consistency (torch vs ggml f16, same model)
 
-Continuous quantities use relative diff; the AbsRel/chamfer/d1 absolute diffs reflect the known GT-invalid-border divergence (see RESULTS.md §3), not porting errors.
+Relative difference = |f16 - torch| / torch, largest metric of the family; the AbsRel/chamfer/d1/AUC columns are absolute differences (AUC@k spans 0-1).
 
-| model | pose-family max rel diff | FOV-angle family max rel diff | fx/fy max rel diff | dAbsRel | dchamfer | dd1 |
-|------|------------------|----------------------|------------------|---------|----------|-----|
-| 512 | 0.0235% | 2.2402% | 2.2497% | 0.00009 | 0.00019 | 0.00001 |
-| 416 | 0.0227% | 1.0616% | 1.1669% | 0.00015 | 0.00023 | 0.00000 |
-| text | 0.0388% | 2.6031% | 2.7833% | 0.00001 | 0.00004 | 0.00001 |
+| variant | pose-family max rel diff | FOV-angle family max rel diff | fx/fy max rel diff | AUC family max abs diff | dAbsRel | dchamfer | dd1 |
+|---|---|---|---|---|---|---|---|
+| 512 model 512x336 | 0.0066% | 1.2138% | 1.3111% | 0.00000 | 0.00002 | 0.00002 | 0.00000 |
+| 416-reproduce 416x272 | 0.0316% | 1.1456% | 1.0268% | 0.00000 | 0.00007 | 0.00033 | 0.00000 |
+| 256-text 256x176 | 0.0615% | 1.2351% | 1.3029% | 0.00000 | 0.00011 | 0.00049 | 0.00001 |
+
+## Reading the matrix
+
+- rot_err_deg is ~45 deg and ATE ~0.86 for torch and for every tier on this split: the 13 fixed windows are hard for the pairwise pose head of all runtimes alike, so these columns are torch-matched consistency checks rather than quality scores — the random-walk official protocol (130 sets, `results/vggt-omega/bench_official_eth3d_*.md`) is the quality metric.
+- Depth and point-cloud columns are the metric-level agreement test. Largest gap to the torch column of the same variant: depth AbsRel q8_0 1.05% / q6_K 0.93%; RMSE q8_0 1.22% / q6_K 3.71%; ATE q8_0 0.05% / q6_K 0.09%; chamfer q8_0 0.62% / q6_K 1.62%; fscore q8_0 0.08% / q6_K 0.15%.
+- SqRel and the intrinsics columns are small quantities: the quant tiers swing them by up to 30.9% of torch, the f16 tier by at most 4.4%.
+- Depth AbsRel of the 416-reproduce / 256-text models is 1.53x / 2.29x the 512 model's (torch column) — the cpp tiers track their own torch column at every resolution.

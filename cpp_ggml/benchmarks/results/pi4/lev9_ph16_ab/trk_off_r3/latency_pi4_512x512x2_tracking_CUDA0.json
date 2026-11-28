@@ -1,0 +1,88 @@
+{
+  "cli": "build-cuda/bin/vggt-cli",
+  "model": "pi4",
+  "H": 512,
+  "W": 512,
+  "S": 2,
+  "repeats": 7,
+  "warmup": 2,
+  "tracking": true,
+  "f16_act": false,
+  "entries": {
+    "f16": {
+      "backend": "CUDA0",
+      "inference_ms": {
+        "p50": 634.42,
+        "p95": 642.64,
+        "mean": 635.41
+      },
+      "stage_ms": {
+        "stage1_backbone": 98.43,
+        "stage2_aggregator": 0.0,
+        "stage3_heads": 0.0
+      },
+      "iterations_ms": [
+        633.01,
+        635.6,
+        633.63,
+        633.83,
+        634.42,
+        634.78,
+        642.64
+      ],
+      "samples": [
+        {
+          "backend": "CUDA0",
+          "S": 2,
+          "H": 512,
+          "W": 512,
+          "image_size": 512,
+          "resize_mode": "balanced",
+          "timing_ms": {
+            "load_model": 767.34,
+            "preprocess": 3.84,
+            "build_graphs": 565.67,
+            "inference_total": 642.64,
+            "refiner_build_b": 4.88,
+            "refiner_fill_conv0": 0.0,
+            "refiner_fill_convp": 0.0,
+            "refiner_fill_feat": 0.0,
+            "refiner_fill_pool": 0.0,
+            "refiner_fill_up": 0.0,
+            "refiner_get": 0.88,
+            "refiner_host_idx": 5.93,
+            "refiner_idx_bins": 0.0,
+            "refiner_idx_fill": 2.18,
+            "refiner_idx_lvl0": 0.0,
+            "refiner_idx_pool": 0.0,
+            "refiner_idx_slots": 3.75,
+            "refiner_upload": 0.0,
+            "refiner_upload_cond": 2.92,
+            "stage1_backbone": 98.4,
+            "stage2_point_head": 65.24,
+            "stage3_refiner": 80.13,
+            "stage4_tracking": 299.74,
+            "stage5_mmask": 74.43,
+            "write_outputs": 19.64,
+            "end_to_end": 7277.0,
+            "warmup": 2.0,
+            "repeats": 7.0,
+            "inference_p50": 634.42,
+            "inference_p95": 642.64,
+            "inference_mean": 635.41,
+            "stage1_p50": 98.43,
+            "iterations_ms": [
+              633.01,
+              635.6,
+              633.63,
+              633.83,
+              634.42,
+              634.78,
+              642.64
+            ]
+          }
+        }
+      ]
+    }
+  }
+}

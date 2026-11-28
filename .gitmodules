@@ -17,3 +17,6 @@
 	path = cpp_ggml/third_party/dust3r-src
 	url = https://github.com/naver/dust3r.git
 	shallow = true
+[submodule "cpp_ggml/third_party/pi4-src"]
+	path = cpp_ggml/third_party/pi4-src
+	url = https://github.com/yyfz/Pi4

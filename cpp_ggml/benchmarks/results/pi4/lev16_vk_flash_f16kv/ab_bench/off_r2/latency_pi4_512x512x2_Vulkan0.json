@@ -1,0 +1,94 @@
+{
+  "cli": "build-vulkan/bin/vggt-cli",
+  "model": "pi4",
+  "H": 512,
+  "W": 512,
+  "S": 2,
+  "repeats": 10,
+  "warmup": 3,
+  "tracking": false,
+  "f16_act": false,
+  "entries": {
+    "f16": {
+      "backend": "Vulkan0",
+      "inference_ms": {
+        "p50": 192.97,
+        "p95": 195.83,
+        "mean": 193.29
+      },
+      "stage_ms": {
+        "stage1_backbone": 66.21,
+        "stage2_aggregator": 0.0,
+        "stage3_heads": 0.0
+      },
+      "iterations_ms": [
+        193.01,
+        192.97,
+        192.49,
+        192.87,
+        192.73,
+        195.83,
+        193.02,
+        194.19,
+        193.68,
+        192.14
+      ],
+      "samples": [
+        {
+          "backend": "Vulkan0",
+          "S": 2,
+          "H": 512,
+          "W": 512,
+          "image_size": 512,
+          "resize_mode": "balanced",
+          "timing_ms": {
+            "load_model": 901.52,
+            "preprocess": 3.78,
+            "build_graphs": 591.74,
+            "inference_total": 192.14,
+            "refiner_build_b": 3.64,
+            "refiner_fill_conv0": 0.0,
+            "refiner_fill_convp": 0.0,
+            "refiner_fill_feat": 0.0,
+            "refiner_fill_pool": 0.0,
+            "refiner_fill_up": 0.0,
+            "refiner_get": 0.72,
+            "refiner_host_idx": 2.75,
+            "refiner_idx_bins": 1.04,
+            "refiner_idx_fill": 0.54,
+            "refiner_idx_lvl0": 0.0,
+            "refiner_idx_pool": 1.17,
+            "refiner_idx_slots": 2.21,
+            "refiner_upload": 0.0,
+            "refiner_upload_cond": 1.33,
+            "refiner_vk_fill": 0.53,
+            "refiner_vk_idx_iters": 6.0,
+            "stage1_backbone": 66.07,
+            "stage2_point_head": 40.23,
+            "stage3_refiner": 70.77,
+            "write_outputs": 8.05,
+            "end_to_end": 4042.2,
+            "warmup": 3.0,
+            "repeats": 10.0,
+            "inference_p50": 192.97,
+            "inference_p95": 195.83,
+            "inference_mean": 193.29,
+            "stage1_p50": 66.21,
+            "iterations_ms": [
+              193.01,
+              192.97,
+              192.49,
+              192.87,
+              192.73,
+              195.83,
+              193.02,
+              194.19,
+              193.68,
+              192.14
+            ]
+          }
+        }
+      ]
+    }
+  }
+}

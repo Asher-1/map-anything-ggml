@@ -1,0 +1,45 @@
+== vggt_omega f16 build-cpu ==
+  pose_enc         max 0.00053  med_rel 0.00012  (gate med < 0.01)
+  depth            max 0.00921  med_rel 0.00069  (gate med < 0.005)
+  depth_conf       max 0.00227  med_rel 0.00005  (gate med < 0.05)
+  GATE: PASS  [vggt_omega f16]
+== vggt_omega f16 build-cuda ==
+  pose_enc         max 0.00253  med_rel 0.00042  (gate med < 0.01)
+  depth            max 0.08904  med_rel 0.00314  (gate med < 0.005)
+  depth_conf       max 0.01138  med_rel 0.00008  (gate med < 0.05)
+  GATE: PASS  [vggt_omega f16]
+== vggt_omega f16 build-vulkan ==
+  pose_enc         max 0.01085  med_rel 0.00154  (gate med < 0.01)
+  depth            max 0.14281  med_rel 0.00416  (gate med < 0.005)
+  depth_conf       max 0.08026  med_rel 0.00033  (gate med < 0.05)
+  GATE: PASS  [vggt_omega f16]
+== vggt_omega q8_0 build-cpu ==
+  pose_enc         max 0.00467  med_rel 0.00142  (gate med < 0.03)
+  depth            max 0.21601  med_rel 0.00544  (gate med < 0.015)
+  depth_conf       max 0.04453  med_rel 0.00027  (gate med < 0.15)
+  GATE: PASS  [vggt_omega q8_0]
+== vggt_omega q8_0 build-cuda ==
+  pose_enc         max 0.00311  med_rel 0.00115  (gate med < 0.03)
+  depth            max 0.23574  med_rel 0.00802  (gate med < 0.015)
+  depth_conf       max 0.07216  med_rel 0.00045  (gate med < 0.15)
+  GATE: PASS  [vggt_omega q8_0]
+== vggt_omega q8_0 build-vulkan ==
+  pose_enc         max 0.02050  med_rel 0.00385  (gate med < 0.03)
+  depth            max 0.17574  med_rel 0.00871  (gate med < 0.015)
+  depth_conf       max 0.05345  med_rel 0.00035  (gate med < 0.15)
+  GATE: PASS  [vggt_omega q8_0]
+== vggt_omega q6_K build-cpu ==
+  pose_enc         max 0.01892  med_rel 0.00539  (gate med < 0.04)
+  depth            max 0.46974  med_rel 0.02623  (gate med < 0.035)
+  depth_conf       max 0.21753  med_rel 0.00220  (gate med < 0.15)
+  GATE: PASS  [vggt_omega q6_K]
+== vggt_omega q6_K build-cuda ==
+  pose_enc         max 0.02070  med_rel 0.00480  (gate med < 0.04)
+  depth            max 0.47732  med_rel 0.01930  (gate med < 0.035)
+  depth_conf       max 0.19344  med_rel 0.00143  (gate med < 0.15)
+  GATE: PASS  [vggt_omega q6_K]
+== vggt_omega q6_K build-vulkan ==
+  pose_enc         max 0.02497  med_rel 0.00459  (gate med < 0.04)
+  depth            max 0.43669  med_rel 0.02418  (gate med < 0.035)
+  depth_conf       max 0.19548  med_rel 0.00121  (gate med < 0.15)
+  GATE: PASS  [vggt_omega q6_K]

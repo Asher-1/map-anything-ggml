@@ -20,12 +20,28 @@
 #include "ggml.h"
 #include "ggml-alloc.h"
 #include "ggml-backend.h"
+#ifdef MAP_USE_CUDA
+#  include "ggml-cuda.h"   // ggml_cuda_submconv_fun (fused submconv tag)
+#  include "ggml-cuda-refiner.h"  // lev6: device-side refiner index build
+#endif
+#ifdef MAP_USE_VULKAN
+#  include "ggml-vk-refiner.h"  // lev13 vk-4: device-side refiner conv0 indices
+#  include "ggml-vulkan.h"  // ggml_vk_submconv_tc_fun (fused submconv tag)
+#endif
+#ifdef MAP_CUDA_HOSTPIN
+#  include <cuda_runtime.h>  // cudaHostRegister: pinned staging for big uploads
+#endif
 
 #include <chrono>
+#include <climits>
+#include <unordered_map>
+#include <unordered_set>
 #include <cmath>
+#include <limits>
 #include <cstring>
 #include <string.h>
 #include <cstdlib>
+#include <algorithm>
 #include <map>
 #include <vector>
 
@@ -334,7 +350,7 @@ struct VGGTRuntime::Impl : IGraphBuilder {
         ggml_tensor* x1 = ggml_cont(ctx, ggml_view_2d(ctx, x2d, half, x2d->ne[1],
                                                       x2d->nb[1], 0));
         ggml_tensor* x2 = ggml_cont(ctx, ggml_view_2d(ctx, x2d, half, x2d->ne[1],
-                                                      x2d->nb[1], half * sizeof(float)));
+                                                      x2d->nb[1], half * ggml_type_size(x->type)));
         ggml_tensor* c1 = ggml_cont(ctx, ggml_view_2d(ctx, c2d, half, c2d->ne[1],
                                                       c2d->nb[1], 0));
         ggml_tensor* s1 = ggml_cont(ctx, ggml_view_2d(ctx, s2d, half, s2d->ne[1],
@@ -1015,6 +1031,60 @@ struct VGGTRuntime::Impl : IGraphBuilder {
     }
 
     // ---------- weights ----------
+    // CUDA-parity hook (default off, so every existing model keeps its
+    // native quantized GEMM path). Pi4Impl overrides it: CUDA's MMQ
+    // kernels quantize ACTIVATIONS to q8_1 online (block scale = max/127),
+    // whose noise floor (med rel 0.0054, p99 0.39 — measured vs a numpy
+    // q8_1 simulation matching MMQ to 1.1e-6) is ~33x the weight-quant
+    // noise. pi4's 18+16-block stack with massive activations amplifies
+    // that chaotically on degenerate inputs (teaser identical-frame pair:
+    // scale drifted 21%). Staging the quantized weights as F32 on CUDA
+    // restores the GPU floor of the staged CPU path (CPU keeps f32
+    // activations for f32 weights). Cost: VRAM grows to the
+    // f32 tier and GEMMs run f32 cuBLAS — acceptable because pi4's
+    // bottleneck is the sparse refiner's gather bandwidth, not GEMM
+    // throughput.
+    virtual bool dequant_quant_on_cuda() const { return false; }
+
+    // CPU-parity hook: tensor-name prefixes whose QUANTIZED weights are
+    // staged as F32 on the CPU backend (default = the shared DINOv2
+    // backbone; Dust3rImpl names its encoder "enc."). The prefix must cover
+    // the encoder BLOCKS only: in every fleet GGUF the quantized tensors
+    // under the prefix are exactly the backbone blocks (the other bb.* /
+    // enc.* tensors are F32), and pi4's "enc." would additionally catch
+    // the encoder->decoder projection (see Pi4Impl). Why the
+    // backbone only: ggml-cpu's quantized matmul quantizes the ACTIVATIONS
+    // too — Q8_0 per 32 elements under q8_0 weights, Q8_K per 256 under
+    // K-quants (one fp16 scale for the whole 256-wide block;
+    // ggml_compute_forward_mul_mat). The GPU backends keep the activation
+    // rounding far coarser-grained (CUDA MMQ: q8_1 per 32, the hook above;
+    // cuBLAS/Vulkan paths: f16 weights x f16/f32 activations), which is why
+    // the same GGUF gates clean on CUDA/Vulkan. ViT token streams
+    // carry per-channel outliers that make one 256-wide block scale crush
+    // every small element of the block, so the CPU quant tiers used to
+    // sit 1.5-5.6x above the GPU tiers on the same GGUF. Attribution by
+    // staging subsets (teaser/kart gate frames, 2026-11-28; "all" = every
+    // quantized tensor, encoder = this hook only):
+    //   omega q8_0   depth  native 0.01707  encoder 0.00544  all 0.00513
+    //   pi3   q5_K   lp     native 0.07286  encoder 0.05739  all 0.06089
+    //   pi3x  q6_K   lp     native 0.08182  encoder 0.01886  all 0.01886
+    //   mapanything q6_K depth native 0.02551 encoder 0.00509  all 0.00248
+    //   vggt-1b q5_K depth  native 0.05879  encoder 0.04980  all 0.05008
+    //   dust3r q6_K  lp     native 0.03234  encoder 0.01314  all 0.01263
+    // (pi4 q8_0 kart CPU cell, three variants: native lp 0.00645 / scale rel
+    // 0.01556; enc.blocks staged 0.00665 / 0.00501; enc.projection staged too
+    // 0.01306 / 0.02242 -> pi4 stages the blocks only.)
+    // The encoder explains the whole excess on every model, so the decoder
+    // / head weights keep the native int8 dot and their RAM saving; the
+    // staged part costs F32 RAM (302M params = 1.2 GB on the 518-family
+    // backbones) and no measurable CPU time (pi3x q6_K P50 12.4-12.8 s
+    // either way). MAPGGML_CPU_NATIVE_QUANT=<non-empty> restores the
+    // pre-2026-11-28 behaviour (not gate-covered; its floors are the
+    // "native" column above and in benchmarks/results/gate_matrix.md).
+    virtual std::vector<const char*> cpu_dequant_prefixes() const {
+        return {"bb."};
+    }
+
     bool stage_weights() {
         const size_t n = m->tensors.size();
         ggml_init_params wp{ggml_tensor_overhead() * n + (1u << 20), nullptr,
@@ -1025,18 +1095,39 @@ struct VGGTRuntime::Impl : IGraphBuilder {
         // as F32 makes the f16 GGUF tier bit-identical to the f32 tier on
         // every backend (the CUDA f16-weight GEMM kernels otherwise quantize
         // activations internally; the CPU backend already cast per call).
-        // K-quants keep their native type — the quant IS the tier.
-        auto staged_type = [](ggml_type t) {
-            return t == GGML_TYPE_F16 ? GGML_TYPE_F32 : t;
+        // K-quants keep their native type — the quant IS the tier — unless
+        // the model opts into CUDA dequant staging (hook above).
+        const bool dq_cuda =
+            dequant_quant_on_cuda() && be.name.rfind("CUDA", 0) == 0;
+        const bool dq_cpu_native = [] {
+            const char* e = getenv("MAPGGML_CPU_NATIVE_QUANT");
+            return e && *e;
+        }();
+        std::vector<std::string> dq_cpu;
+        if (be.name == "CPU" && !dq_cpu_native)
+            for (const char* p : cpu_dequant_prefixes()) dq_cpu.emplace_back(p);
+        auto dq_cpu_hit = [&dq_cpu](const std::string& name) {
+            for (const auto& p : dq_cpu)
+                if (name.rfind(p, 0) == 0) return true;
+            return false;
+        };
+        auto staged_type = [dq_cuda, &dq_cpu_hit](const std::string& name,
+                                                  ggml_type t) {
+            if (t == GGML_TYPE_F16) return GGML_TYPE_F32;
+            if (ggml_is_quantized(t) && (dq_cuda || dq_cpu_hit(name)))
+                return GGML_TYPE_F32;
+            return t;
         };
         for (const auto& [name, ht] : m->tensors) {
-            ggml_tensor* t = ggml_new_tensor(wctx, staged_type(ht.type), 4, ht.ne);
+            ggml_tensor* t = ggml_new_tensor(wctx, staged_type(name, ht.type), 4, ht.ne);
             ggml_set_name(t, name.c_str());
             wt[name] = t;
         }
         wbuf = ggml_backend_alloc_ctx_tensors(wctx, be.handle);
         if (!wbuf) return false;
+        size_t n_dq_cpu = 0, n_quant = 0;
         for (const auto& [name, ht] : m->tensors) {
+            if (ggml_is_quantized(ht.type)) n_quant++;
             if (ht.type == GGML_TYPE_F16) {
                 const int64_t nels =
                     ht.ne[0] * ht.ne[1] * ht.ne[2] * ht.ne[3];
@@ -1047,13 +1138,37 @@ struct VGGTRuntime::Impl : IGraphBuilder {
                     f32[(size_t)i] = ggml_fp16_to_fp32(h16[i]);
                 ggml_backend_tensor_set(wt[name], f32.data(), 0,
                                         nels * sizeof(float));
+            } else if (ggml_is_quantized(ht.type) &&
+                       wt[name]->type == GGML_TYPE_F32) {
+                if (!dq_cuda) n_dq_cpu++;
+                // row-wise dequantization via the type traits (same code
+                // path the CPU backend uses before its f32 dot products)
+                const int64_t nrows = ht.ne[1] * ht.ne[2] * ht.ne[3];
+                const size_t row_bytes = ggml_row_size(ht.type, ht.ne[0]);
+                std::vector<float> f32((size_t)(nrows * ht.ne[0]));
+                const ggml_to_float_t to_float =
+                    ggml_get_type_traits(ht.type)->to_float;
+                for (int64_t r = 0; r < nrows; r++)
+                    to_float(ht.data.data() + (size_t)r * row_bytes,
+                             f32.data() + (size_t)r * ht.ne[0], ht.ne[0]);
+                ggml_backend_tensor_set(wt[name], f32.data(), 0,
+                                        f32.size() * sizeof(float));
             } else {
                 ggml_backend_tensor_set(wt[name], ht.data.data(), 0,
                                         nbytes_of(ht.type, ht.ne));
             }
         }
+        if (!dq_cpu.empty() && n_quant > 0 && n_dq_cpu == 0) {
+            // a stale prefix list would silently restore the noisy path
+            log_error("cpu dequant staging: no quantized tensor matches the "
+                      "prefix list");
+            return false;
+        }
         log_info("weights staged: %zu tensors, buffer %.2f GB", n,
                  ggml_backend_buffer_get_size(wbuf) / 1e9);
+        if (n_dq_cpu > 0)
+            log_info("cpu dequant staging: %zu of %zu quantized tensors -> F32",
+                     n_dq_cpu, n_quant);
         return true;
     }
 
@@ -1380,7 +1495,7 @@ struct VGGTRuntime::Impl : IGraphBuilder {
     ggml_context* ictx = nullptr;
     ggml_backend_buffer_t ibuf = nullptr;
 
-    ~Impl() {
+    virtual ~Impl() {
         if (galloc) ggml_gallocr_free(galloc);
         if (gctx) ggml_free(gctx);
         if (ibuf) ggml_backend_buffer_free(ibuf);
@@ -3336,6 +3451,13 @@ struct VGGTRuntime::Dust3rImpl final : VGGTRuntime::VGGTImpl {
     ggml_tensor* in_sin_dec = nullptr;
     ggml_tensor* out_raw = nullptr; // {W, H, 4, S} concat(head1, head2)
 
+    // CPU dequant staging for the encoder (dust3r names it "enc.N", not
+    // "bb." — see the cpu_dequant_prefixes() comment in Impl; encoder
+    // staging 0.01314 vs native 0.03234 on the q6_K gate cell)
+    std::vector<const char*> cpu_dequant_prefixes() const override {
+        return {"enc."};
+    }
+
     // croco RoPE2D rows (freq 100, 0-based (y, x) grid positions, all
     // tokens, head-independent rows): [cy|cy|cx|cx] segment layout, the
     // same one build_rope_rows_vggt emits, so rope_apply_vggt applies it
@@ -4382,6 +4504,6093 @@ static RegisterBuilder g_reg_vggt(
 static RegisterBuilder g_reg_vggt_omega(
     "vggt_omega", [] {
         return std::unique_ptr<IGraphBuilder>(new VGGTRuntime::Impl());
+    });
+
+// -----------------------------------------------------------------
+// The Pi4 builder (yyfz/Pi4, "pi^4: A Foundation Model for 4D Scene
+// Geometry and Motion", general.architecture="pi4"). Grounded in the
+// official sources (third_party/pi4-src, pi4/models/*.py):
+//   * custom encoder (NOT DINOv2): patch_embed conv k16 s16 (3->1024),
+//     5 prefix tokens, 18 blocks (LN eps 1e-5, NO qk-norm, residual_scales
+//     2xC, GELU-erf MLP 4x); a PERIODIC 2D rotary on patch tokens only
+//     (angles 2*pi*coord/periods from the checkpoint buffer, coords
+//     (x+0.5,y+0.5)/max(Hp,Wp)*2-1; rotate pairs (i, i+32) -> a single
+//     rope_apply(64) with rows [a|a], a = [ay(16)|ax(16)]); blocks 11/17
+//     feed norm(patch tokens) concat -> projection Linear(2048->1024);
+//   * geometry decoder: per-frame register tokens + 16 steps of
+//     [frame_block (grid rope, T=5+P, B=S) | global_block (NO rope,
+//     T=S*(5+P), B=1)], each with per-channel TimeGates
+//     (Linear128->64->SiLU->Linear64->3072 + 1, per-channel attention /
+//     feedforward / output scales) and residual_scales; readout block;
+//   * camera head: projects(1024->768) + 2 blocks (grid rope, 12 heads,
+//     no qk-norm, no residual_scales) + linear_out -> slice [5:] ->
+//     2 CameraResidual (Linear-ReLU x3 + skip) -> token mean -> MLP ->
+//     pose Linear(512->12) = [t(3)|rot(9) row-major]; the host reuses
+//     pi3_svd_pose verbatim (identical normalize-rows/transposed-SVD
+//     formula, verified against pi4.models.heads.camera.forward);
+//   * metric head: learnable token + 2 CrossBlocks (cross-attn over ALL
+//     patch tokens, q roped at the frame-0 patch-0 position) -> exp;
+//   * point head per frame: ConvPyramid over the token grid with
+//     aspect-ratio coordinate channels (channels fastest in torch (2,H,W)
+//     == ne {W,H,2}), PixelShuffle(2) resamplers, GroupNorm(1) /
+//     GroupNorm(C/32) residuals with REPLICATE-padded conv3x3;
+//   * depth refiner per frame, 3 iterations: SparseUNet over the 4D grid
+//     (row, col, zbin) with zbin = round(log_depth*256) - amin;
+//     FlexGEMM semantics pinned to commit b2fadb29:
+//       - submanifold conv3x3x3 = standard Conv3d offsets -1..+1 evaluated
+//         at active sites only, out-of-grid neighbors contribute zero;
+//       - SparsePool3d(2,2,mean) = per output voxel mean over its ACTIVE
+//         members only (denominator = member count);
+//       - SparseUpsample3d(2, nearest) = each target (skip) coordinate
+//         copies its parent (r>>1, c>>1, z>>1).
+//     The C++ graph expresses all three with host-computed slot indices +
+//     ggml_get_rows (sentinel zero row) + ggml_mul_mat - no new ggml ops,
+//     identical code path on CPU/CUDA/Vulkan. Sparse slots are (row, col,
+//     z) triples keyed by a direct-address table; z-slot capacity per
+//     (row,col) is kRefinerZSlots (8) with a fail-fast host check. The
+//     official FlexGEMM builds a dynamic hashmap (unlimited z per cell);
+//     8 slots cover real depth fields (logdepth 5% noise splits a pooled
+//     cell into at most 3-4 z-bins) while keeping the direct-address
+//     table static and graph-shape stable across iterations.
+//   * output contract: pi3 family (camera_poses c2w 4x4 row-major via
+//     SVD, local_points = [rays*depth | depth] so camera-z = depth,
+//     sigmoid conf, world points) + metric scale like mapanything
+//     (outputs are METRIC: translations/points x scale, .scale.bin keeps
+//     the factor; matches the official save_visualization semantics).
+//   * tracking (motion decoder / tracker / motion mask) is phase 2; its
+//     weights are dropped by the converter.
+struct VGGTRuntime::Pi4Impl : VGGTRuntime::Impl {
+    static constexpr int kPrefixEnc = 5;   // encoder prefix tokens / frame
+    static constexpr int kPrefixDec = 5;   // decoder register tokens / frame
+    static constexpr int kRefinerZSlots = 8;  // z slots per (row,col), pooled levels
+    int Nd = 0;                            // decoder tokens per frame (5 + P)
+    // --f16-act encoder island: per-build cache of F16-cast small weights
+    // (norm/bias/scales/prefix/rope tables). gctx is recreated every
+    // iteration, so the cache MUST be cleared at build_main entry — the
+    // cast nodes live in the old context. Keyed by the persistent weight
+    // tensor pointer (wt entries survive rebuilds).
+    mutable std::unordered_map<const ggml_tensor*, ggml_tensor*> w16cache;
+    mutable std::unordered_map<const ggml_tensor*, ggml_tensor*> w16scache;
+    // lev22 load-time F16 staging of island-only weights (see w16): the
+    // tensor itself is retyped to F16 but KEEPS its F32 buffer/data until
+    // finalize_f16_weights (those bytes are the cast source).
+    mutable std::unordered_set<const ggml_tensor*> f16_staged;
+    mutable std::unordered_set<const ggml_tensor*> f16_hw;   // pre-divided by kF16ActScale
+    mutable bool weights_final = false;    // set once wbuf is compacted
+    // MAPGGML_F16W_VERIFY=2: host snapshot of wbuf after finalize, re-checked
+    // after the first inference (weights overwritten at run time?)
+    std::vector<uint8_t> f16w_snap;
+    std::unordered_map<const ggml_tensor*, size_t> f16w_off;
+
+    // ---- graphs: main (enc+dec+heads) + per-frame point head (A) +
+    // per-iteration refiner (B). A/B have their own context/galloc/graph;
+    // their inputs live in their own ctx so ggml_backend_tensor_set can
+    // refresh them per frame / per iteration.
+    ggml_context* actx = nullptr;   // graph A inputs
+    ggml_backend_buffer_t abuf = nullptr;
+    ggml_gallocr_t agalloc = nullptr;
+    ggml_cgraph* graph_a = nullptr;
+    ggml_context* bctx = nullptr;   // graph B inputs (indices uploaded per iter)
+    ggml_context* bctxg = nullptr;  // graph B compute-graph context
+    ggml_backend_buffer_t bbuf = nullptr;
+    ggml_gallocr_t bgalloc = nullptr;
+    ggml_cgraph* graph_b = nullptr;
+    int gb_caps[5] = {-1, -1, -1, -1, -1};  // persistent graph-B capacity per level
+    // (survives free_graph_b; rebuilt only when n_alive exceeds capacity, so
+    // the shrinking refiner active sets reuse one static graph across iters)
+
+    // graph B is built lazily on the first refiner iteration and rebuilt
+    // only when an active set exceeds its capacity (gb_caps); widths are
+    // fixed at capacity and unused slots are sentinel-padded on upload.
+    void free_graph_b() {
+        if (bgalloc) { ggml_gallocr_free(bgalloc); bgalloc = nullptr; }
+        if (bbuf) { ggml_backend_buffer_free(bbuf); bbuf = nullptr; }
+        if (bctxg) { ggml_free(bctxg); bctxg = nullptr; }
+        if (bctx) { ggml_free(bctx); bctx = nullptr; }
+        graph_b = nullptr;
+        b_zbin0 = nullptr;   // lives in bctx (vk_conv0 kernel input)
+        d_lp = d_cf = nullptr;   // lev21 epilogue outputs live in bctxg
+        for (int l = 0; l < 5; l++) zero_row_b[l] = nullptr;   // live in bctx
+        augcpy = false;
+        for (int l = 0; l < 5; l++) aug16_b[l] = nullptr;
+        for (int l = 0; l < 4; l++) aug32_b[l] = aug16u_b[l] = aug32u_b[l] = nullptr;
+    }
+
+    // main-graph outputs
+    ggml_tensor* out_pose_raw4 = nullptr;  // {12, 1, S} raw [t|rot]
+    ggml_tensor* out_scale = nullptr;      // {1, 1, 1} exp(scale logits)
+    ggml_tensor* out_geom = nullptr;       // {C, P, S} decoder patch tokens
+    ggml_tensor* out_motion = nullptr;     // {C, P, S} motion tokens (tracking)
+    // ---- tracking head (phase 2): T0 static features + T1 RAFT iteration ----
+    // T0: motion tokens -> proj + ConvPyramid(512,256,128,128)->128, images
+    // -> RGBEncoder->128, fmap_conv(cat)->64 @ H/2; query-rotate the frame
+    // axis, flatten to {64, N} (N = S*h2*w2) and build hidden0. T1: one
+    // static iteration graph run 5x (host swaps flow/hidden + recomputes
+    // the bilinear-warp gather indices from the current flow).
+    ggml_context* t0ictx = nullptr; ggml_context* t0ctx = nullptr;
+    ggml_cgraph* graph_t0 = nullptr;
+    ggml_backend_buffer_t t0ibuf = nullptr; ggml_gallocr_t t0alloc = nullptr;
+    ggml_tensor* t0_mtok = nullptr;    // {C, P, S} motion tokens input
+    ggml_tensor* t0_order = nullptr;   // {S} i32 (s+q)%S rotation
+    ggml_tensor* t0_feat = nullptr;    // {64, N} rotated flat features
+    ggml_tensor* t0_ref = nullptr;     // {64, Npix} reference frame flat
+    ggml_tensor* t0_hidden0 = nullptr; // {64, N}
+    ggml_context* t1ictx = nullptr; ggml_context* t1ctx = nullptr;
+    ggml_cgraph* graph_t1 = nullptr;
+    ggml_backend_buffer_t t1ibuf = nullptr; ggml_gallocr_t t1alloc = nullptr;
+    ggml_tensor* t1_flow = nullptr;    // {2, N} input flow
+    ggml_tensor* t1_hidden = nullptr;  // {64, N} input hidden
+    ggml_tensor* t1_widx[4] = {};      // {N} i32 bilinear corner rows
+    ggml_tensor* t1_wwgt[4] = {};      // {1, N} bilinear corner weights
+    ggml_tensor* t1_feat = nullptr;    // {64, N} static features
+    ggml_tensor* t1_ref = nullptr;     // {64, Npix} static reference
+    ggml_tensor* t1_pos = nullptr;     // {384, Pt, 1} interpolated pos rows
+    ggml_tensor* t1_zero64 = nullptr;  // {64, 1} warp sentinel row
+    ggml_tensor* t1_zero2 = nullptr;   // {2, 1} convex sentinel row
+    ggml_tensor* t1_cidx[9] = {};      // {N} i32 static 3x3 neighbor rows
+    ggml_tensor* t1_hidden_new = nullptr;  // {64, N}
+    ggml_tensor* t1_flow_new = nullptr;    // {2, N}
+    ggml_tensor* t1_up_flow = nullptr;     // {W, H, 2, S}
+    ggml_tensor* t1_up_info = nullptr;     // {W, H, 2, S}
+    int h2 = 0, w2 = 0, Npix = 0, Ntot = 0, Pt = 0;  // tracking grid sizes
+    int cu_call_idx = 0;  // convex_upsample dump tag (0=flow call, 1=info)
+    std::vector<float> trk_feat, trk_ref, trk_hidden, trk_flow;
+    std::vector<int32_t> widx[4]; std::vector<float> wwgt[4];
+    std::vector<int32_t> cidx[9]; std::vector<float> pos_rows;
+#ifdef MAPGGML_ENABLE_DUMP
+    // tracking dumps MUST NOT join the main-graph dbg_nodes (those are
+    // flushed right after stage 1, before T0/T1 ever compute -> scratch
+    // garbage). t0 flushed after the T0 compute, t1 per RAFT iteration.
+    mutable std::vector<ggml_tensor*> t0_dbg;
+    mutable std::vector<std::string> t0_dbg_names;
+    mutable std::vector<ggml_tensor*> t1_dbg;
+    mutable std::vector<std::string> t1_dbg_names;
+#endif
+    // ---- motion mask head (phase 2 p2s7): SINGLE-FRAME static graph ----
+    // MotionMask.forward loops frames with batch=1 and zero cross-frame
+    // coupling, so one fixed-shape graph (1024x1024 encoder input) runs S
+    // times. Layouts: feature maps {W,H,C,1} (ggml conv convention, bytes
+    // == torch (1,C,H,W)); Hiera tokens {C,N,1} channel-fastest (bytes ==
+    // torch (1,H,W,C)). Window partition/unpartition are STATIC host index
+    // tables (get_rows); padded window slots gather the zero row (official
+    // pads AFTER norm1, so padding tokens are exact zeros in the softmax).
+    ggml_context* mmictx = nullptr; ggml_context* mmctx = nullptr;
+    ggml_cgraph* graph_mm = nullptr;
+    ggml_backend_buffer_t mmibuf = nullptr; ggml_gallocr_t mmalloc = nullptr;
+    ggml_tensor* mm_img = nullptr;    // {1024,1024,3,1} normalized RGB
+    ggml_tensor* mm_mtok = nullptr;   // {1024,P,1} motion tokens per frame
+    ggml_tensor* mm_pos = nullptr;    // {256,256,96,1} bicubic pos + tile
+    ggml_tensor* mm_zero = nullptr;   // {768,1} zero row (padding sentinel)
+    ggml_tensor* mm_pa = nullptr;     // partition 256/win8  {65536} i32
+    ggml_tensor* mm_pb = nullptr;     // partition 128/win4  {16384}
+    ggml_tensor* mm_pc = nullptr;     // partition 64/win14  {4900} pad70
+    ggml_tensor* mm_pd = nullptr;     // partition 32/win7   {1225} pad35
+    ggml_tensor* mm_ua0 = nullptr;    // unpartition 256/win8 {65536}
+    ggml_tensor* mm_ua = nullptr;     // unpartition 128/win4 {16384}
+    ggml_tensor* mm_ub = nullptr;     // unpartition 64/win2  {4096}
+    ggml_tensor* mm_uc = nullptr;     // unpartition 64/win14 {4096} crop
+    ggml_tensor* mm_ud = nullptr;     // unpartition 32/win7  {1024} crop
+    ggml_tensor* mm_out = nullptr;    // {W,H,1,1} mask logits
+    std::vector<float> mm_pos_rows;
+    std::vector<int32_t> mm_pidx[4], mm_uidx[5];
+#ifdef MAPGGML_ENABLE_DUMP
+    mutable std::vector<ggml_tensor*> mm_dbg;
+    mutable std::vector<std::string> mm_dbg_names;
+#endif
+    // graph A outputs (per frame)
+    ggml_tensor* a_rays_ld = nullptr;      // {W, H, 3, 1} [dx, dy, log_depth]
+    ggml_tensor* a_conf = nullptr;         // {W, H, 1, 1} raw conf logits
+    ggml_tensor* a_cond = nullptr;         // {Wp, Hp, 512, 1} refiner condition
+    // lev18a zero-copy (device-resident) hand-offs; only built when zc()
+    ggml_tensor* a_cond_t = nullptr;        // {512, Hp*Wp} a_cond, slot-major
+    ggml_tensor* a_geom = nullptr;          // {C, P*S} alias of the main graph's out_geom
+    ggml_tensor* a_idx = nullptr;           // {P} I32 view slice of a_geom (get_rows)
+    std::vector<int> a_idx_host;            // 0..P*S-1, constant
+    // graph B output
+    ggml_tensor* b_residual = nullptr;     // {1, N0} log-depth residual
+
+    // lev20 device-side geometry glue (dg). Without it the host sits in the
+    // refiner loop: per view it reads the point-head planes back, splits
+    // them, computes the coarse log-depth (exp -> clamp -> log), uploads ld
+    // to the index kernels, reads every iteration's residual back, adds it
+    // on the host and re-uploads, then exponentiates into local_points
+    // (~9 ms/frame on both GPU backends; the official forward keeps all of
+    // that on device, ~0.7 ms). With dg the live log-depth tensor g_ld never
+    // leaves the device:
+    //   graph A tail  (C0): g_ld = log(clamp_min(exp(plane2), 1e-6))
+    //   index kernels      read g_ld / the ray planes of a_rays_ld directly
+    //   graph B tail  (C1): g_ld += residual      (official log_depth + res)
+    //   graph D             : {4, N0} = pixel-interleaved
+    //                        [rx*d*s, ry*d*s, d*s, sigmoid(conf)] per pixel,
+    //                        read back ONCE per view (d = exp(g_ld), s = scale)
+    // LAYOUT (iron rule #4): g_ld {1, N0}, flat n = w + W*h (pixel index);
+    // a_rays_ld {W, H, 3, 1} planes x | y | log_depth, each n-fastest; the
+    // {4, N0} readback is pixel-interleaved [x,y,z,conf] at 4n + c;
+    // out.local_points takes xyz verbatim (torch (H,W,3) C-order) and
+    // out.conf is pixel-major.
+    // NUMERICS: exp/log/sigmoid move from libm to the GPU math libs (CUDA
+    // expf/logf, Vulkan exp2/log2-based shaders), so log-depth picks up ~1 ulp
+    // jitter -> a few pixels land on another z-bin; depth/points/conf are no
+    // longer bit-identical to the host path (poses/scale untouched). The
+    // gate (not md5) is the acceptance; the host path stays as the control.
+    // A device index-path failure mid-frame falls back to the host loop;
+    // dg_host_fallback() materializes the host copies first.
+    // MAPGGML_NO_DEVGLUE=1 restores the host loop (same-binary A/B ctrl).
+    bool dg_on = false;                    // build-time decision (graph shape)
+    bool dg_host_fallback(std::vector<float>& ld, std::vector<float>& rx,
+                          std::vector<float>& ry,
+                          std::vector<float>& raysld,
+                          std::vector<float>& confp, int s, VGGTOutputs& out);
+    ggml_tensor* g_ld = nullptr;           // {1, N0} live log-depth (actx/abuf)
+    ggml_tensor* d_out = nullptr;          // {4, N0} graph-D output
+    // lev21 epilogue-in-graph-B: the graph-D math moves to the tail of
+    // graph B (rebuilt with it), emitting the two tensors in their FINAL
+    // host layouts so the readbacks land straight in VGGTOutputs (no
+    // {4,N0} staging buffer, no scatter loop) and graph D -- one graph
+    // launch per view, VK ~1.3 ms / CUDA ~0.6 ms of host record+submit for
+    // 52 us of GPU work (GGML_VK_PERF_LOGGER) -- is gone entirely.
+    //   d_lp {3, N0}: concat(x, y, z, dim 0) of three {1, N0} rows. A
+    //     concat along ne0 of single-row tensors is PIXEL-INTERLEAVED
+    //     (result[i,n] = src_i[0,n] -> flat 3n + c), i.e. exactly
+    //     out.local_points for view s (torch (H,W,3) C-order, n = w + W*h).
+    //   d_cf {1, N0}: sigmoid(conf logits), pixel-major == out.conf.
+    // The tail runs on EVERY refiner iteration (3x ~50 us of redundant GPU
+    // work); only the last iteration's values are read, and they are
+    // bit-identical to graph D reading g_ld after graph B: C1 (ld += res)
+    // precedes the tail on the same stream. MAPGGML_NO_EPILOG=1 restores
+    // graph D (same-binary A/B control).
+    ggml_tensor* d_lp = nullptr;           // {3, N0} epilogue output (bctxg)
+    ggml_tensor* d_cf = nullptr;          // {1, N0} epilogue output (bctxg)
+    bool epi() const {
+        static const bool off = getenv("MAPGGML_NO_EPILOG") != nullptr;
+        return !off;
+    }
+    ggml_tensor* dg_alias(ggml_context* ctx, const ggml_tensor* base,
+                          int64_t off_bytes) const;
+    ggml_tensor* dg_scale(ggml_context* ctx) const;
+    void build_epilogue(ggml_context* gc);
+    bool build_graph_d();
+    bool devglue();
+    ggml_context* dctx = nullptr;          // graph-D view tensors (no alloc)
+    ggml_context* dctxg = nullptr;        // graph-D compute context
+    ggml_gallocr_t dgalloc = nullptr;
+    ggml_cgraph* graph_d = nullptr;
+
+    // graph A inputs
+    ggml_tensor* a_tok = nullptr;          // {C, P, 1} frame tokens
+    ggml_tensor* a_uv[5] = {nullptr, nullptr, nullptr, nullptr, nullptr};
+    // graph B inputs
+    ggml_tensor* b_feat = nullptr;         // {3, N0} [dx, dy, log_depth] slots
+    ggml_tensor* b_cond = nullptr;         // {Wp, Hp, 512, 1}
+    ggml_tensor* b_idx[5];                // submconv im2col neighbor slots {cap*27}
+    ggml_tensor* b_zbin0 = nullptr;       // {N0} level-0 z-bins (vk_conv0 input)
+    ggml_tensor* b_pool_idx[4][8];         // pool member slots
+    ggml_tensor* b_pool_inv[4];            // {1, cap} 1/count per output slot
+    ggml_tensor* b_up_idx[4];              // target -> parent slots
+    ggml_tensor* b_cond_idx = nullptr;     // bottleneck condition slots
+    ggml_tensor* zero_row_b[5] = {nullptr, nullptr, nullptr, nullptr, nullptr};
+    // lev23 sentinel-padded activations (CUDA only, see aug_cpy): f16 conv
+    // sources / f32 pool sources per level {C_l, al(l)+1}; the up path's
+    // gather source has the NEXT level's width {C_lt, al(lt+1)+1}, so it owns
+    // separate buffers (sharing would move the zero row under the other use).
+    bool augcpy = false;
+    ggml_tensor* aug16_b[5] = {nullptr, nullptr, nullptr, nullptr, nullptr};
+    ggml_tensor* aug32_b[4] = {nullptr, nullptr, nullptr, nullptr};
+    ggml_tensor* aug16u_b[4] = {nullptr, nullptr, nullptr, nullptr};
+    ggml_tensor* aug32u_b[4] = {nullptr, nullptr, nullptr, nullptr};
+
+    // host scratch for build_refiner_indices (rebuilt per frame per iter).
+    // (r, c, z) -> slot lookup: the official FlexGEMM neighbour cache uses
+    // a hashmap because the number of distinct z values per (row, col) is
+    // data-dependent (depth edges pool into many z-bins). The z domain is
+    // nonetheless BOUNDED, so a direct-address table covers every possible
+    // cell; a per-build generation stamp replaces both clearing and hashing
+    // (measured: the unordered_map version cost ~250 ms/iteration in
+    // refiner_host_idx, ~25% of CUDA end-to-end).
+    // Level 0 needs no table at all (dense pixel grid, direct bin probe).
+    // The per-level z domain is SHRUNK to the actual bin span: level-l z
+    // values are level-0 bins >> l, so zdom[l] = (bmax-bmin >> l) + 1
+    // covers every reachable cell. Cells beyond it were never addressable
+    // (same bounds check), so slot numbering and every lookup stay
+    // bit-identical while the table drops from Hl*Wl*1024 (512 MB at
+    // level 1 for 512x512) to L3-resident sizes — the random first-touch
+    // writes and the 27-neighbor find_slot probes were DRAM/TLB-bound.
+    static constexpr int kRefinerZDomain = 1024;  // hard cap (span > e^4)
+    struct DACell { uint32_t gen; int slot; };
+    std::vector<DACell> da_table[5];   // levels 1-4, sized Hl*Wl*zdom[l]
+    int zdom[5] = {0, 0, 0, 0, 0};     // per-level z domain (set per build)
+    uint32_t da_gen = 0;
+    std::vector<int> slot_r[5], slot_c[5], slot_z[5];   // per-slot coordinates
+    std::vector<int> pool_cnt;                          // per-slot member count
+    std::vector<int> bins_scratch;
+    int host_bmin = 0, host_bmax = 0;  // raw-bin extremes of the last slots build (probe reference)
+    int n_alive[5] = {0, 0, 0, 0, 0};
+    // host index buffers (filled by build_refiner_indices, uploaded by
+    // upload_refiner_indices once graph B has been sized to n_alive)
+    std::vector<int> ref_pidx[4][8];     // pool member slots (sentinel = gb_caps[l])
+    std::vector<float> ref_pinv[4];      // 1/count per pooled slot
+    std::vector<int> ref_conv[5];        // submconv im2col indices [t*27+k] (sentinel = capacity)
+    std::vector<int> ref_up[4];          // nearest-upsample parent slots
+    std::vector<int> ref_cond;           // bottleneck condition gather
+    std::vector<float> ref_feat;         // {3, N0} [rays_x | rays_y | log_depth]
+    std::vector<float> host_cond;        // {Wp, Hp, 512} refiner condition (per frame)
+    // Host index buffers are pre-padded to capacity by fill_refiner_indices,
+    // so upload_refiner_indices is ONE tensor_set per input (each set is a
+    // full cudaMemcpyAsync+streamSynchronize round trip).
+#ifdef MAP_CUDA_HOSTPIN
+    // Page-lock the big per-iteration upload sources in place: pageable
+    // cudaMemcpyAsync stages through an internal pinned bounce buffer at
+    // ~half DMA bandwidth. Re-registration follows vector reallocation.
+    struct PinnedHost {
+        void* p = nullptr;
+        size_t n = 0;
+        void pin(void* data, size_t bytes) {
+            if (p == data && n == bytes) return;
+            unpin();
+            if (cudaHostRegister(data, bytes, cudaHostRegisterDefault) ==
+                cudaSuccess) {
+                p = data;
+                n = bytes;
+            }
+        }
+        void unpin() {
+            if (p) cudaHostUnregister(p);
+            p = nullptr;
+            n = 0;
+        }
+        ~PinnedHost() { unpin(); }
+    };
+    PinnedHost pin_conv0, pin_feat;
+    // the remaining index sources are pageable by default; pin them too so
+    // the batched async upload runs at full DMA bandwidth (no bounce buffer)
+    PinnedHost pin_pidx[4][8], pin_pinv[4], pin_convp[4], pin_up[4], pin_cond;
+#endif
+    // fine-grained host-phase accumulators (reset each run, reported as
+    // refiner_idx_* / refiner_fill_* timing keys)
+    double ms_up_cond = 0.0;
+    double ms_idx_bins = 0.0, ms_idx_lvl0 = 0.0, ms_idx_pool = 0.0;
+    double ms_vk_fill = 0.0;  // S5: device fill wall time, summed over iterations
+    double ms_fill_pool = 0.0, ms_fill_conv0 = 0.0, ms_fill_convp = 0.0,
+           ms_fill_up = 0.0, ms_fill_feat = 0.0;
+
+    // lev13 vk-4: Vulkan level-0 conv indices on device (patch 0014). The
+    // upload microbench (tests/upload_vk_bench.cpp) falsified the per-call
+    // overhead hypothesis — tensor_set is bandwidth-bound (~10.8 GB/s) —
+    // so the lever is BYTES: level 0 is dense, its 27-way probe is a pure
+    // function of the 1 MB z-bin array, replacing the 28 MB index upload
+    // (53% of the refiner upload traffic) + the host conv0 fill.
+    // MAPGGML_NO_VKCONV0=1 restores the host path (same-binary A/B ctrl).
+    bool vk_conv0() const {
+        static const bool off = getenv("MAPGGML_NO_VKCONV0") != nullptr;
+        return be.name.rfind("Vulkan", 0) == 0 && !off;
+    }
+#ifdef MAP_USE_VULKAN
+    // lev14 Gap1 S1 (patch 0016): device-bins shadow probe switch (debug
+    // only; the probe inputs live in the vkpool scratch). Same-binary A/B:
+    // unset env = production path.
+    bool vk_bins_probe() const {
+        static const bool on = getenv("MAPGGML_VKBINS_DEBUG") != nullptr;
+        return on && be.name.rfind("Vulkan", 0) == 0;
+    }
+    // run the device bins and compare against bins_scratch/host_bmin/bmax
+    void vk_bins_shadow(const std::vector<float>& ld);
+    // lev14 Gap1 S2/S3 (patch 0017/0018): device-pool SHADOW probe switch
+    // (debug only). Under MAPGGML_VKPOOL_DEBUG=1 the device runs the FULL
+    // 4-level pool chain (ggml_vk_refiner_pool_chain, one submit + 2 fences)
+    // and the host compares every level's slot coords, n_alive, pool_cnt and
+    // the 8 pool member indices slot by slot against the host tables.
+    // Zero production footprint: unset env = host path only.
+    bool vk_pool_probe() const {
+        static const bool on = getenv("MAPGGML_VKPOOL_DEBUG") != nullptr;
+        return on && be.name.rfind("Vulkan", 0) == 0;
+    }
+    // lev14 Gap1 S5: PRODUCTION device-side refiner index build (bins ->
+    // 4-level chain -> fill, patches 0016-0019): the host slots / fill /
+    // upload phases (~78 ms/frame) are replaced by kernels writing the
+    // graph-B index inputs directly; the host receives only two small
+    // readbacks per iteration ({bmin, bmax} -> zdom, then 4 x n_alive for the
+    // capacity decision). Indices are bit-identical to the host path (S1-S4
+    // evidence), so the model output is unchanged. The shadow probes force
+    // the host path (they need it as the reference).
+    // MAPGGML_NO_VK_IDX=1 restores the host path (A/B ctrl, same binary).
+    // A scratch allocation failure latches the host path (vk_scratch).
+    bool vk_idx_enabled() {
+        static const bool off = getenv("MAPGGML_NO_VK_IDX") != nullptr;
+        return be.name.rfind("Vulkan", 0) == 0 && !off && !vkpool.failed &&
+               !vk_pool_probe() && !vk_bins_probe();
+    }
+    // lev21 lever 3 (patch 0021): fuse the two sync points around the bins
+    // pass (reducer-init upload + bminmax readback) and the n_all readback
+    // into the kernels' own submits. The production slots phase fenced 6x
+    // per refiner iteration: [init upload] [bins] [bminmax get] [chain]
+    // [n_all get] [fill]; with this ON it is 4: [bins+init+get] [chain+get]
+    // [fill] (+ the graph-B compute's own submit). DEFAULT-ON; the kernels,
+    // their bytes and the order of every host-visible value are unchanged.
+    // MAPGGML_NO_VKFUSE=1 restores the 6-fence protocol (same-binary A/B).
+    bool vk_fuse() const {
+        static const bool off = getenv("MAPGGML_NO_VKFUSE") != nullptr;
+        return !off;
+    }
+    // dedicated device buffers, allocated ONCE at the hard cap (4 tables of
+    // Rh[l]*Rw[l]*1024 I32 = 274 + 69 + 17 + 4 MB at 518x518): NOT graph-B
+    // inputs, so a graph-B rebuild never reallocates them (pitfall #22:
+    // gen-stamped direct-address tables are allocated once). ld / bins /
+    // bminmax live here too (S5): they must survive graph-B rebuilds and exist
+    // BEFORE the first build (the slot phase runs first).
+    struct VkPoolProbe {
+        ggml_context* ctx = nullptr;
+        ggml_backend_buffer_t buf = nullptr;
+        ggml_tensor *da[4] = {}, *xyz[4] = {}, *cnt[4] = {}, *pidx[4] = {}, *n[4] = {};
+        ggml_tensor *bsum = nullptr, *boff = nullptr, *flags = nullptr;
+        ggml_tensor *pcnt = nullptr;  // S4: {N0} shared pool_cnt mirror (chain out)
+        // lev18b: the four n[l] counters live in ONE tensor n_all, each in its
+        // own 16-byte slot (n[l] = byte offset 16*l; the chain kernel binds
+        // every n[l] as a storage buffer, which must be aligned), so run()
+        // reads them with ONE readback instead of four fence+staging round
+        // trips per refiner iteration.
+        ggml_tensor *n_all = nullptr;  // {16} I32 [n0 @0 | n1 @4 | n2 @8 | n3 @12]
+        ggml_tensor *ld = nullptr, *bins = nullptr, *bminmax = nullptr;  // S5: {N0} F32 / {N0} I32 / {2} I32
+        double ms = 0.0;  // accumulated device wall time (upload+bins+chain+readback)
+        double ms_fill = 0.0;  // S4: device fill wall time, summed over iterations
+        bool failed = false;   // S5: alloc failed -> stay on the host path
+        ~VkPoolProbe() { free(); }
+        void free() {
+            if (buf) { ggml_backend_buffer_free(buf); buf = nullptr; }
+            if (ctx) { ggml_free(ctx); ctx = nullptr; }
+            for (int l = 0; l < 4; l++) da[l] = xyz[l] = cnt[l] = pidx[l] = n[l] = nullptr;
+            bsum = boff = flags = pcnt = nullptr;
+            ld = bins = bminmax = n_all = nullptr;
+        }
+        // returns false on allocation failure (caller disables the probe)
+        bool ensure(ggml_backend_t backend, int N0, const int64_t cells[4]);
+    } vkpool;
+    std::vector<int> host_pool_l[4];  // pool_cnt snapshot of every level (right after its pool iteration)
+    // S5 shared helpers: allocate the scratch once (false on failure) and
+    // fill the chain / fill_io parameter structs from the current state
+    bool vk_scratch();
+    void vk_chain_params(ggml_vk_refiner_chain_params& cp,
+                         ggml_vk_refiner_chain_level (&lv)[4], const int zd[5]);
+    void vk_fill_setup(ggml_vk_refiner_fill_io& f);
+    // run the device 4-level chain and compare against the host tables
+    void vk_pool_shadow(const std::vector<float>& ld);
+    // lev14 Gap1 S4 (patch 0019): index-fill SHADOW probe switch (debug only;
+    // requires MAPGGML_VKPOOL_DEBUG=1 because it consumes the chain's outputs).
+    // Under MAPGGML_VKFILL_DEBUG=1 the device fills the PRODUCTION graph-B
+    // index inputs (b_idx / b_pool_idx / b_pool_inv / b_up_idx /
+    // b_cond_idx / b_feat) via ggml_vk_refiner_fill; they are read back and
+    // compared byte-for-byte with the host fill_refiner_indices arrays, then
+    // the regular upload overwrites them (identical bytes if IDENTICAL), so
+    // the model output is untouched. Unset env = zero footprint.
+    bool vk_fill_probe() const {
+        static const bool on = getenv("MAPGGML_VKFILL_DEBUG") != nullptr;
+        return on && vk_pool_probe();
+    }
+    void vk_fill_shadow(const std::vector<float>& ld);
+    // S5 production path (see vk_idx_enabled)
+    bool vk_refiner_slots(const std::vector<float>& ld);  // bins + chain + readbacks
+    bool vk_refiner_bins(const std::vector<float>& ld);   // ld upload -> bins -> zdom
+    bool vk_refiner_chain();                             // chain -> n_alive[1..4]
+    void vk_refiner_fill();                               // graph-B inputs on device
+#endif
+
+#ifdef MAP_USE_CUDA
+    // lev6: device-side refiner index build. The host slot/fill/upload phases
+    // (~73 ms/frame on CUDA) are replaced by kernels writing the graph-B input
+    // tensors directly. Device scratch is allocated once at the hard cap (N0
+    // slots / Hl*Wl*1024 cells); the addressed prefix shrinks with zdom.
+    // MAPGGML_NO_GPU_IDX=1 restores the host path (A/B ctrl, same binary).
+    bool gpu_idx_enabled() const {
+        static const bool off = getenv("MAPGGML_NO_GPU_IDX") != nullptr;
+        return be.name.rfind("CUDA", 0) == 0 && !off;
+    }
+    struct GpuIdxScratch {
+        bool alloc = false;
+        // lev19: device rx/ry hold the current view's planes (see
+        // gpu_refiner_slots); cleared when a view writes new rx/ry
+        bool xy_valid = false;
+        float *ld = nullptr, *rx = nullptr, *ry = nullptr;
+        int *bins = nullptr, *pool_cnt = nullptr, *n_alive = nullptr,
+            *bminmax = nullptr;
+        int *slot_r[5] = {}, *slot_c[5] = {}, *slot_z[5] = {};
+        int *da_slot[4] = {};
+        int *ft[4] = {}, *ft_keys[4] = {}, *ft_vals[4] = {},
+            *ft_count = nullptr;
+        void *cub_temp = nullptr;
+        size_t cub_temp_bytes = 0;
+        void ensure(int N0, const int Hl[5], const int Wl[5]);
+        void release();
+        ~GpuIdxScratch() { release(); }
+    } gidx;
+    // phase 1+2: bins + pool, read back zdom + n_alive (host capacity decision)
+    bool gpu_refiner_slots(const std::vector<float>& ld,
+                           const std::vector<float>& rx,
+                           const std::vector<float>& ry);
+    // phase 3: fill graph-B index/feature inputs (caps finalized)
+    void gpu_refiner_fill();
+#endif
+
+    int find_slot(int l, int r, int c, int z) const {
+        if (r < 0 || r >= Hl[l] || c < 0 || c >= Wl[l] ||
+            z < 0 || z >= zdom[l]) return -1;
+        if (l == 0) {
+            // dense pixel grid: slot = pixel index iff its bin matches
+            // (same semantics as the old level-0 hashmap, no table)
+            const int p = r * W + c;
+            return slot_z[0][p] == z ? p : -1;
+        }
+        const DACell& cell =
+            da_table[l][((size_t)r * Rw[l] + c) * zdom[l] + z];
+        return cell.gen == da_gen ? cell.slot : -1;
+    }
+
+    // host tables (rope rows / pyramid coords)
+    std::vector<float> host_cos_enc, host_sin_enc;      // {dh, nh, Nenc, S}
+    std::vector<float> host_cos_fy, host_sin_fy;        // frame rope y {32, nh, Nd, S}
+    std::vector<float> host_cos_fx, host_sin_fx;        // frame rope x
+    std::vector<float> host_cos_my, host_sin_my;        // camera rope y {32, 12, Nd, S}
+    std::vector<float> host_cos_mx, host_sin_mx;        // camera rope x
+    std::vector<float> host_cos_sy, host_sin_sy;        // metric k rope y {32, 12, S*P, 1}
+    std::vector<float> host_cos_sx, host_sin_sx;        // metric k rope x
+    std::vector<float> host_cos_qy, host_sin_qy;        // metric q rope y {32, 12, 1, 1}
+    std::vector<float> host_cos_qx, host_sin_qx;        // metric q rope x
+    std::vector<float> host_uv[5];                      // pyramid coords {Wl, Hl, 2}
+    double build_ms_a = 0.0, build_ms_b = 0.0;
+
+    // sparse slot geometry (host, rebuilt per frame per iteration)
+    int N0 = 0;                          // level-0 slots = H*W
+    int Hl[5], Wl[5];                    // grid dims per level (H/2^l)
+    int Rh[5], Rw[5];                    // reachable dims per level (ceil(H/2^l))
+
+    // main-graph rope/input tensors (see build_main)
+    ggml_tensor* in_cos_enc = nullptr;   // {dh, nh, Nenc, S} periodic rotary
+    ggml_tensor* in_sin_enc = nullptr;
+    ggml_tensor* in_cos_fy = nullptr;    // decoder grid rope y {32, nh, Nd, S}
+    ggml_tensor* in_sin_fy = nullptr;
+    ggml_tensor* in_cos_fx = nullptr;
+    ggml_tensor* in_sin_fx = nullptr;
+    ggml_tensor* in_cos_my = nullptr;    // camera rope y {32, 12, Nd, S}
+    ggml_tensor* in_sin_my = nullptr;
+    ggml_tensor* in_cos_mx = nullptr;
+    ggml_tensor* in_sin_mx = nullptr;
+    ggml_tensor* in_cos_sy = nullptr;    // metric k rope y {32, 12, S*P, 1}
+    ggml_tensor* in_sin_sy = nullptr;
+    ggml_tensor* in_cos_sx = nullptr;
+    ggml_tensor* in_sin_sx = nullptr;
+    ggml_tensor* in_cos_qy = nullptr;    // metric q rope y {32, 12, 1, 1}
+    ggml_tensor* in_sin_qy = nullptr;
+    ggml_tensor* in_cos_qx = nullptr;
+    ggml_tensor* in_sin_qx = nullptr;
+    ggml_tensor* in_one4 = nullptr;      // {1,1,1,1} 1.0f for the TimeGates +1
+    ggml_tensor* in_eps4 = nullptr;      // {1,1,1,1} 1e-5f for gn_vk (lev13)
+
+#ifdef MAPGGML_ENABLE_DUMP
+    void dump_node(ggml_tensor* t, const std::string& name) const {
+        ggml_set_output(t);
+        dbg_nodes.push_back(t);
+        dbg_names.push_back(std::string(MAP_DUMP_DIR()) + "/" + name + ".bin");
+    }
+#endif
+
+    // ---------- rope tables ----------
+    // Encoder periodic rotary: rows (T, dh) with row = [a | a],
+    // a = [sin/cos(ay_j) j<16 | sin/cos(ax_j) j<16],
+    // ay = 2*pi*cy/periods[j] with cy = (y+0.5)/max(Hp,Wp)*2-1 and the
+    // CHECKPOINT periods buffer (f32; recomputing shifts every angle).
+    // Prefix tokens keep identity rows (cos=1, sin=0): pi4 applies the
+    // rotary ONLY to the patch tokens (prefix = token_count - hw).
+    void build_rope_rows_pi4_encoder(int Hp, int Wp, const float* periods,
+                                     std::vector<float>& cos_out,
+                                     std::vector<float>& sin_out) {
+        const int dh = C / nh;                     // 64
+        const int grid = Hp * Wp;
+        const int T = kPrefixEnc + grid;
+        const double mx = (double)std::max(Hp, Wp);
+        cos_out.assign((size_t)T * dh, 0.0f);
+        sin_out.assign((size_t)T * dh, 0.0f);
+        for (int t = 0; t < T; t++) {
+            float* crow = &cos_out[(size_t)t * dh];
+            float* srow = &sin_out[(size_t)t * dh];
+            if (t < kPrefixEnc) {
+                for (int j = 0; j < dh; j++) crow[j] = 1.0f;  // identity
+                continue;
+            }
+            const int pt = t - kPrefixEnc;
+            const int py = pt / Wp, px = pt % Wp;
+            const double cy = ((double)py + 0.5) / mx * 2.0 - 1.0;
+            const double cx = ((double)px + 0.5) / mx * 2.0 - 1.0;
+            // a = [ay(16) | ax(16)] tiled twice over dh=64
+            for (int j = 0; j < dh / 4; j++) {
+                const double ay = 2.0 * M_PI * cy / (double)periods[j];
+                const double ax = 2.0 * M_PI * cx / (double)periods[j];
+                const double vals[4] = {ay, ax, ay, ax};
+                for (int k = 0; k < 4; k++) {
+                    crow[j + k * (dh / 4)] = (float)std::cos(vals[k]);
+                    srow[j + k * (dh / 4)] = (float)std::sin(vals[k]);
+                }
+            }
+        }
+    }
+
+    // Pi4 grid_rope (layers.py): frequencies 100^(-2j/32) (== pi3 rope100),
+    // integer positions (+1 base, prefix 5 rows at 0). Per 32-dim HALF the
+    // rotate pairs are (i, i+16) with rows [a(16)|a(16)]; the y half (dims
+    // 0..31) uses the row coord, the x half (dims 32..63) the col coord.
+    // Expressed with two rope_apply(32) calls; table rows are per-token
+    // cos/sin of length 32 (tiled), replicated across heads by the caller.
+    void build_grid_rope_half(int Hp, int Wp, int prefix_rows, int axis,
+                              std::vector<float>& cos_out,
+                              std::vector<float>& sin_out) {
+        const int h32 = 32;                        // half width (dh 64 / 2)
+        const int grid = Hp * Wp;
+        const int T = prefix_rows + grid;
+        cos_out.assign((size_t)T * h32, 0.0f);
+        sin_out.assign((size_t)T * h32, 0.0f);
+        for (int t = 0; t < T; t++) {
+            const int coord = (t < prefix_rows)
+                                  ? 0
+                                  : ((axis == 0 ? (t - prefix_rows) / Wp
+                                                : (t - prefix_rows) % Wp) + 1);
+            float* crow = &cos_out[(size_t)t * h32];
+            float* srow = &sin_out[(size_t)t * h32];
+            for (int j = 0; j < h32 / 2; j++) {
+                const double a = (double)coord * std::pow(100.0, -(double)j / 16.0);
+                // [a(16) | a(16)] tiled across the 32-wide half
+                crow[j] = crow[j + h32 / 2] = (float)std::cos(a);
+                srow[j] = srow[j + h32 / 2] = (float)std::sin(a);
+            }
+        }
+    }
+
+    // Replicate a per-token 32-wide table across the head axis to the
+    // {h32, nh, T, B} layout rope_apply consumes (row = (s*nh+t)*nh+h).
+    static void spread_heads(int h32, int heads, int T, int B,
+                             const std::vector<float>& tok_rows,
+                             std::vector<float>& out) {
+        out.assign((size_t)h32 * heads * T * B, 0.0f);
+        for (int b = 0; b < B; b++)
+            for (int t = 0; t < T; t++)
+                for (int h = 0; h < heads; h++) {
+                    float* dst = &out[(((size_t)b * T + t) * heads + h) * h32];
+                    memcpy(dst, &tok_rows[(size_t)t * h32], h32 * sizeof(float));
+                }
+    }
+
+    // ---------- shared blocks ----------
+    // lev17: pi4-only LEAN rotary (the base-class rope_apply stays untouched
+    // for the other builders). Same arithmetic, same op order -> bit-identical
+    // outputs; only the copies go:
+    //   LAYOUT x2d {dh, R} (R = nh*T*B flattened in memory order), row = one
+    //   head-row; x1 = dims [0, dh/2), x2 = dims [dh/2, dh) as STRIDED views
+    //   (row stride dh*4 bytes, no cont), same for the c1/s1 table halves.
+    //   a = x1*c1 - x2*s1 ;  b = x2*c1 + x1*s1 ;  out row = [a | b]
+    // The table rows are tiled halves by construction ([a|a], [a|a|a|a]), so
+    // the first half equals the second and c1/s1 serve both a and b (the old
+    // code also used only c1/s1). rope_apply spent 12 cont + 8 mul + 2 sub +
+    // 2 add + 3 concat + 1 cont = 28 submitted nodes per call, ~3200 of the
+    // main graph's 6950; this is 7.
+    bool lean_rope() const {
+        static const bool off = getenv("MAPGGML_NO_LEANROPE") != nullptr;
+        return !off;
+    }
+    // x2d/c2d/s2d: 2-D {dh, R} (views allowed), returns {dh, R} contiguous
+    ggml_tensor* rope_half(ggml_context* ctx, ggml_tensor* x2d, int dh,
+                           ggml_tensor* c2d, ggml_tensor* s2d) const {
+        const int64_t half = dh / 2;
+        const int64_t R = x2d->ne[1];
+        ggml_tensor* x1 = ggml_view_2d(ctx, x2d, half, R, x2d->nb[1], 0);
+        ggml_tensor* x2 = ggml_view_2d(ctx, x2d, half, R, x2d->nb[1],
+                                      half * ggml_type_size(x2d->type));
+        ggml_tensor* c1 = ggml_view_2d(ctx, c2d, half, R, c2d->nb[1], 0);
+        ggml_tensor* s1 = ggml_view_2d(ctx, s2d, half, R, s2d->nb[1], 0);
+        // out rows: [x1*c1 - x2*s1 | x2*c1 + x1*s1]
+        ggml_tensor* a = ggml_sub(ctx, ggml_mul(ctx, x1, c1),
+                                  ggml_mul(ctx, x2, s1));
+        ggml_tensor* b = ggml_add(ctx, ggml_mul(ctx, x2, c1),
+                                  ggml_mul(ctx, x1, s1));
+        return ggml_concat(ctx, a, b, 0);                    // {dh, R} contiguous
+    }
+    // {dh, nh, T, B} -> {dh, nh, T, B}: the concat output is already
+    // contiguous, so the trailing reshape is free (rope_apply cont()'d again)
+    ggml_tensor* rope_lean(ggml_context* ctx, ggml_tensor* x, int dh,
+                            ggml_tensor* cos_rows, ggml_tensor* sin_rows) const {
+        const int64_t R = x->ne[1] * x->ne[2] * x->ne[3];
+        ggml_tensor* x2d = ggml_reshape_2d(ctx, x, dh, R);
+        ggml_tensor* c2d = ggml_reshape_2d(ctx, cos_rows, dh, R);
+        ggml_tensor* s2d = ggml_reshape_2d(ctx, sin_rows, dh, R);
+        return ggml_reshape_4d(ctx, rope_half(ctx, x2d, dh, c2d, s2d),
+                               x->ne[0], x->ne[1], x->ne[2], x->ne[3]);
+    }
+    // grid rope over a {dh=64, nh, T, B} tensor: two rope half-rotations
+    // with independent y/x tables, concatenated back on ne0.
+    //   x2d {64, R} row = one head-row; h1 = dims [0, 32) (y), h2 = dims
+    //   [32, 64) (x) as strided views; table rows are per-token 32-wide.
+    ggml_tensor* rope_grid(ggml_context* ctx, ggml_tensor* x,
+                           ggml_tensor* cos_y, ggml_tensor* sin_y,
+                           ggml_tensor* cos_x, ggml_tensor* sin_x) const {
+        const int64_t R = x->ne[1] * x->ne[2] * x->ne[3];
+        ggml_tensor* x2d = ggml_reshape_2d(ctx, x, x->ne[0], R);
+        if (lean_rope()) {
+            // lev17: no cont on the half views and none after the concat
+            // (the old path copied both halves AND the joined tensor)
+            ggml_tensor* cy2 = ggml_reshape_2d(ctx, cos_y, 32, R);
+            ggml_tensor* sy2 = ggml_reshape_2d(ctx, sin_y, 32, R);
+            ggml_tensor* cx2 = ggml_reshape_2d(ctx, cos_x, 32, R);
+            ggml_tensor* sx2 = ggml_reshape_2d(ctx, sin_x, 32, R);
+            ggml_tensor* h1 = ggml_view_2d(ctx, x2d, 32, R, x2d->nb[1], 0);
+            ggml_tensor* h2 = ggml_view_2d(ctx, x2d, 32, R, x2d->nb[1],
+                                          32 * ggml_type_size(x->type));
+            ggml_tensor* ry = rope_half(ctx, h1, 32, cy2, sy2);
+            ggml_tensor* rx = rope_half(ctx, h2, 32, cx2, sx2);
+            return ggml_reshape_4d(ctx, ggml_concat(ctx, ry, rx, 0),
+                                   x->ne[0], x->ne[1], x->ne[2], x->ne[3]);
+        }
+        ggml_tensor* h1 = ggml_cont(ctx, ggml_view_2d(ctx, x2d, 32, R,
+                                                      x2d->nb[1], 0));
+        ggml_tensor* h2 = ggml_cont(ctx, ggml_view_2d(ctx, x2d, 32, R,
+                                                      x2d->nb[1],
+                                                      32 * ggml_type_size(x->type)));
+        ggml_tensor* cy2 = ggml_reshape_2d(ctx, cos_y, 32, R);
+        ggml_tensor* sy2 = ggml_reshape_2d(ctx, sin_y, 32, R);
+        ggml_tensor* cx2 = ggml_reshape_2d(ctx, cos_x, 32, R);
+        ggml_tensor* sx2 = ggml_reshape_2d(ctx, sin_x, 32, R);
+        ggml_tensor* ry = rope_apply(ctx, h1, 32, cy2, sy2);
+        ggml_tensor* rx = rope_apply(ctx, h2, 32, cx2, sx2);
+        ggml_tensor* o = ggml_concat(ctx, ry, rx, 0);          // {64, R}
+        return ggml_cont(ctx, ggml_reshape_4d(ctx, o, x->ne[0], x->ne[1],
+                                              x->ne[2], x->ne[3]));
+    }
+
+    // Pi4 Attention: fused qkv (converter splits), optional qk-norm
+    // (LayerNorm(dh) eps 1e-5), rope, sdpa, proj. Two rope flavors:
+    //  - cos64 != null: encoder periodic rotary, ONE rope_apply(dh) pass
+    //    (rotate pairs (i, i+dh/2), rows [a|a] tiled);
+    //  - cos_y != null: decoder grid rope, two rope_apply(32) halves with
+    //    independent y/x tables (pairs (i, i+16) per half).
+    ggml_tensor* attention4(ggml_context* ctx, ggml_tensor* x, int dim,
+                            int heads, const std::string& p,
+                            bool qk_norm, ggml_tensor* cos64,
+                            ggml_tensor* sin64, ggml_tensor* cos_y,
+                            ggml_tensor* sin_y, ggml_tensor* cos_x,
+                            ggml_tensor* sin_x, int T, int B) const {
+        const int dh_l = dim / heads;
+        ggml_tensor* q = lin(ctx, x, w((p + ".attn.q.weight").c_str()),
+                             w((p + ".attn.q.bias").c_str()));
+        ggml_tensor* k = lin(ctx, x, w((p + ".attn.k.weight").c_str()),
+                             w((p + ".attn.k.bias").c_str()));
+        ggml_tensor* v = lin(ctx, x, w((p + ".attn.v.weight").c_str()),
+                             w((p + ".attn.v.bias").c_str()));
+        q = ggml_reshape_4d(ctx, q, dh_l, heads, T, B);
+        k = ggml_reshape_4d(ctx, k, dh_l, heads, T, B);
+        v = ggml_reshape_4d(ctx, v, dh_l, heads, T, B);
+        if (qk_norm) {
+            q = ln(ctx, q, w((p + ".attn.q_norm.weight").c_str()),
+                   w((p + ".attn.q_norm.bias").c_str()), 1e-5f);
+            k = ln(ctx, k, w((p + ".attn.k_norm.weight").c_str()),
+                   w((p + ".attn.k_norm.bias").c_str()), 1e-5f);
+        }
+        if (cos64) {
+            // lev17: lean rotary when enabled, the base rope_apply otherwise
+            q = lean_rope() ? rope_lean(ctx, q, dh_l, cos64, sin64)
+                            : rope_apply(ctx, q, dh_l, cos64, sin64);
+            k = lean_rope() ? rope_lean(ctx, k, dh_l, cos64, sin64)
+                            : rope_apply(ctx, k, dh_l, cos64, sin64);
+        } else if (cos_y) {
+            q = rope_grid(ctx, q, cos_y, sin_y, cos_x, sin_x);
+            k = rope_grid(ctx, k, cos_y, sin_y, cos_x, sin_x);
+        }
+        // lev16: K/V F16 before the transpose copy (halves its read+write).
+        // Vulkan keeps the F32 decoder (dec16 is CUDA-only), so this path
+        // fed flash F32 K/V: coopmat2 flash is 2.5-2.8x slower on F32 K/V
+        // than F16 (fa_bench, T=1029 B=2: 289 vs 98 us; T=2058: 543 vs 160;
+        // the production perf-logger read 289/543). Accumulation is f16 in
+        // both cases (op_params prec stays default), so only the K/V
+        // mantissa changes -- the CUDA dec16 island already rounds the whole
+        // stream to F16 and the official runs attention under bf16 autocast.
+        if (attn16() && k->type == GGML_TYPE_F32) {
+            k = ggml_cast(ctx, k, GGML_TYPE_F16);
+            v = ggml_cast(ctx, v, GGML_TYPE_F16);
+        }
+        q = ggml_cont(ctx, ggml_permute(ctx, q, 0, 2, 1, 3));
+        k = ggml_cont(ctx, ggml_permute(ctx, k, 0, 2, 1, 3));
+        v = ggml_cont(ctx, ggml_permute(ctx, v, 0, 2, 1, 3));
+        ggml_tensor* o = attention_out(ctx, q, k, v,
+                                       1.0f / std::sqrt((float)dh_l),
+                                       f32_attn());
+        o = ggml_reshape_3d(ctx, o, dim, T, B);
+        return lin(ctx, o, w((p + ".attn.proj.weight").c_str()),
+                   w((p + ".attn.proj.bias").c_str()));
+    }
+
+    // Pi4 Block: norm1 -> attn -> [*residual_scales[0]] -> [*attention_scale]
+    // -> +; norm2 -> mlp(GELU 4x) -> [*residual_scales[1]] -> [*output_scale].
+    // gates = {3072, 1, 1} graph node (TimeGates output + 1), nullptr for
+    // scale-free calls; with_scales = false for the camera-head blocks
+    // (Block(768, 12) default: scaled=False).
+    ggml_tensor* block4(ggml_context* ctx, ggml_tensor* x, const std::string& p,
+                        int dim, int heads, bool qk_norm, ggml_tensor* cos64,
+                        ggml_tensor* sin64, ggml_tensor* cos_y,
+                        ggml_tensor* sin_y, ggml_tensor* cos_x,
+                        ggml_tensor* sin_x, int T, int B, ggml_tensor* gates,
+                        bool with_scales, ggml_tensor* const* mod = nullptr,
+                        float eps = 1e-5f) const {
+        ggml_tensor* h = ln(ctx, x, w((p + ".norm1.weight").c_str()),
+                            w((p + ".norm1.bias").c_str()), eps);
+        // official Block modulation (pi4 MotionDecoder): per-token affine
+        // on the normed inputs, (1+m0)*ln1+m1 / (1+m2)*ln2+m3; mod[0]/[2]
+        // arrive pre-added with 1 (spatial_condition). Same-shape mul/add.
+        if (mod) h = ggml_add(ctx, ggml_mul(ctx, h, mod[0]), mod[1]);
+        h = attention4(ctx, h, dim, heads, p, qk_norm, cos64, sin64, cos_y,
+                       sin_y, cos_x, sin_x, T, B);
+        if (with_scales) {
+            ggml_tensor* scw = w((p + ".residual_scales").c_str());
+            ggml_tensor* sc0 = ggml_view_3d(ctx, scw, dim, 1, 1, scw->nb[1],
+                                            scw->nb[2], 0);
+            h = ggml_mul(ctx, h, sc0);
+        }
+        // official Block: features = features + attention_scale * attn_out
+        // (the gate scales the RESIDUAL TERM, not the running sum)
+        if (gates) {
+            ggml_tensor* gs = ggml_view_3d(ctx, gates, dim, 1, 1, gates->nb[1],
+                                           gates->nb[2], 0);
+            h = ggml_mul(ctx, h, gs);              // attention_scale
+        }
+        ggml_tensor* x1 = ggml_add(ctx, x, h);
+        ggml_tensor* f = ln(ctx, x1, w((p + ".norm2.weight").c_str()),
+                            w((p + ".norm2.bias").c_str()), eps);
+        if (mod) f = ggml_add(ctx, ggml_mul(ctx, f, mod[2]), mod[3]);
+        f = lin(ctx, f, w((p + ".mlp.fc1.weight").c_str()),
+                w((p + ".mlp.fc1.bias").c_str()));
+        f = ggml_gelu_erf(ctx, f);
+        f = lin(ctx, f, w((p + ".mlp.fc2.weight").c_str()),
+                w((p + ".mlp.fc2.bias").c_str()));
+        if (with_scales) {
+            ggml_tensor* scw = w((p + ".residual_scales").c_str());
+            ggml_tensor* sc1 = ggml_view_3d(ctx, scw, dim, 1, 1, scw->nb[1],
+                                            scw->nb[2], dim * sizeof(float));
+            f = ggml_mul(ctx, f, sc1);
+        }
+        if (gates) {
+            ggml_tensor* gff = ggml_view_3d(ctx, gates, dim, 1, 1, gates->nb[1],
+                                            gates->nb[2], dim * sizeof(float));
+            f = ggml_mul(ctx, f, gff);             // feedforward_scale
+        }
+        ggml_tensor* x2 = ggml_add(ctx, x1, f);
+        if (gates) {
+            // output_scale wraps the WHOLE block output (outside the residual)
+            ggml_tensor* go = ggml_view_3d(ctx, gates, dim, 1, 1, gates->nb[1],
+                                           gates->nb[2], 2 * dim * sizeof(float));
+            x2 = ggml_mul(ctx, x2, go);
+        }
+        return x2;
+    }
+
+    // TimeGates: encoding[step] -> Linear128->64 -> SiLU -> Linear64->3072
+    // -> +1 -> {3072, 1, 1}. All frames/batches share one step's gates.
+    ggml_tensor* time_gates(ggml_context* ctx, const std::string& p,
+                            int step, int steps, ggml_tensor* one) const {
+        (void)steps;
+        ggml_tensor* enc = w((p + ".encoding").c_str());   // gguf ne {128, steps}
+        ggml_tensor* row = ggml_view_3d(ctx, enc, 128, 1, 1, enc->nb[1],
+                                        enc->nb[2], (size_t)step * 128 * sizeof(float));
+        ggml_tensor* g = lin(ctx, row, w((p + ".proj.0.weight").c_str()),
+                             w((p + ".proj.0.bias").c_str()));
+        g = ggml_silu(ctx, g);
+        g = lin(ctx, g, w((p + ".proj.2.weight").c_str()),
+                w((p + ".proj.2.bias").c_str()));
+        return ggml_add(ctx, g, one);
+    }
+
+    // ---- --f16-act encoder island (CUDA patch 0005 / Vulkan patch 0006
+    // norm f16; every other island op — f16 binary broadcast, concat,
+    // repeat, gelu_erf, flash-attn Q-f32/KV-f16, cpy casts — is natively
+    // supported on both backends) ----
+    // Activations stay F16 across the whole 24-block encoder stack: one
+    // cast in after patch_embed, one cast out after enc.projection. Unlike
+    // the per-call F16-activation lin() experiment (measured SLOWER: the
+    // casts outweighed the matmul gain), the island has NO per-call
+    // activation casts — small weights are cast once per build (w16) and
+    // the big matmuls run f16xf16 tensor cores. The decoder/heads stay F32.
+    bool f16a() const {
+        return opts.f16_activations &&
+               (be.name.rfind("CUDA", 0) == 0 ||
+                be.name.rfind("Vulkan", 0) == 0);
+    }
+    // phead 3x3 conv F16-weight path (lev5): under --f16-act the conv3x3_rep
+    // weight is cast to F16 (w16) so conv_2d_p16 takes its im2col-F16-output
+    // + f16 tensor-core mul_mat branch instead of conv_2d_f32. The 3x3
+    // im2col expands the activation 9x; writing it F16 halves that gather
+    // traffic (nsys: im2col_kernel<float> ~22 ms/run was the phead's biggest
+    // single kernel) and the GEMM runs tensor cores. lev10: CUDA im2col
+    // also READS F16 (patch 0011, i2c16 below); Vulkan still reads F32.
+    // MAPGGML_NO_CONV16=1 disables it (A/B ctrl,
+    // same binary). Default (non-f16-act) path stays F32 end-to-end.
+    bool conv16() const {
+        static const bool off = getenv("MAPGGML_NO_CONV16") != nullptr;
+        return f16a() && !off;
+    }
+    // lev10: CUDA im2col accepts F16 input (patch 0011) — the phead island
+    // no longer exits at the im2col boundary: the F16->F32 cast before
+    // every 3x3/1x1 gather is deleted (f16src->f16dst is a pure half copy,
+    // microbench BIT-EXACT vs cast+im2col; saves the ~1.8 ms/frame boundary
+    // cast kernels + halves the im2col read traffic). lev13 vk-2: Vulkan
+    // im2col reads F16 too (patch 0013, same value identity). 
+    // MAPGGML_NO_I2C16=1 restores the cast path (same-binary A/B control;
+    // pair with MAPGGML_NO_GNMB=1 for the full lev9 control identity).
+    bool i2c16() const {
+        static const bool off = getenv("MAPGGML_NO_I2C16") != nullptr;
+        return !off && (be.name.rfind("CUDA", 0) == 0 ||
+                        be.name.rfind("Vulkan", 0) == 0);
+    }
+    // lev8 geometry-decoder F16 island (CUDA-only, DEFAULT-ON, same-binary
+    // A/B via MAPGGML_NO_DEC16=1). Unlike the encoder highway (per-channel
+    // max 129739 -> kF16ActScale), the decoder residual stream is tame:
+    // all-16-step probe on kart 512x512 S=2 measured per-channel max
+    // p50 <= 0.99 / global max 5.74 (2026-11-24, /tmp/dec16_probe) — the
+    // time gates (~1) and residual_scales bound the stream, so NO highway
+    // scale is needed: plain w16/lin16 (no w16s folding), entry cast
+    // F32->F16, exit cast F16->F32, no rescale. Vulkan keeps the F32
+    // decoder (its encoder island already measured flat/negative, §5.10).
+    // The f32 WEIGHT tier also keeps the F32 decoder: it is the
+    // fp32-faithful precision tier with the tightest tracks_3d floor —
+    // the island's ~1e-2 depth perturbation flips chaotic tracks there
+    // (max 3.49 > 2.6) while the f16/q8_0 floors absorb it (gate
+    // 2026-11-24: 8/9 with only CUDA-f32 failing; tier guard -> 9/9).
+    bool dec16() const {
+        static const bool off = getenv("MAPGGML_NO_DEC16") != nullptr;
+        // vkdec16 experiment: opt-in F16 decoder island on Vulkan (default
+        // OFF until its gate/latency verdict is in).
+        static const bool vk_on = getenv("MAPGGML_VK_DEC16") != nullptr;
+        return !off && m->meta.dtype != "f32" &&
+               (be.name.rfind("CUDA", 0) == 0 ||
+                (vk_on && be.name.rfind("Vulkan", 0) == 0));
+    }
+    // lev18a: keep the frame hand-offs on device instead of routing them
+    // through the host (DEFAULT-ON, same-binary A/B via MAPGGML_NO_ZEROCOPY=1).
+    // Both are pure copies, so the outputs are bit-identical:
+    //  - graph A gathers its frame tokens straight out of the main graph's
+    //    out_geom (a_geom alias + get_rows) instead of 8.4 MB readback + 2 x
+    //    4.2 MB upload; a_geom's address is CONSTANT (CUDA graph replay keys
+    //    on pointer identity, ggml_cuda_graph_update_required), the view is
+    //    selected by the a_idx contents re-uploaded per frame.
+    //  - graph A emits a_cond_t in the slot-major layout graph B gathers by
+    //    (b_cond is a cross-graph view); no 2 MB readback + host transpose +
+    //    2 MB upload per frame.
+    bool zc() const {
+        static const bool off = getenv("MAPGGML_NO_ZEROCOPY") != nullptr;
+        return !off;
+    }
+    // lev18b: OpenMP over the element-wise host loops of run() (sigmoid / log
+    // clamps / exp->points / world points; ~4.7 ms serial). DEFAULT-ON,
+    // same-binary A/B via MAPGGML_NO_OMPGLUE=1 (the `if` clause makes the
+    // region run serially). Bit-exact: no cross-element dependence.
+    bool omp_glue() const {
+        static const bool off = getenv("MAPGGML_NO_OMPGLUE") != nullptr;
+        return !off;
+    }
+    // lev16 F16 K/V for the F32 attention path (Vulkan-only, DEFAULT-ON,
+    // same-binary A/B via MAPGGML_NO_ATTN16=1). CUDA is untouched: with
+    // dec16 on, attention4 only serves the camera head and metric head.
+    // The f32 WEIGHT tier keeps F32 K/V (fp32-faithful tier, same guard as
+    // dec16).
+    bool attn16() const {
+        static const bool off = getenv("MAPGGML_NO_ATTN16") != nullptr;
+        return !off && be.name.rfind("Vulkan", 0) == 0 &&
+               m->meta.dtype != "f32";
+    }
+    // lev9 point-head F16 island (CUDA-only, DEFAULT-ON, same-binary A/B
+    // via MAPGGML_NO_PH16=1). The WHOLE graph A stream (points pyramid +
+    // confidence head + feature projector) runs F16: GN/affine/ReLU, the
+    // pad_replicate concat/view chains, pixel_shuffle2's ~5 full-tensor
+    // copies, and the conv output permute+cont all halve their traffic;
+    // the 3x3/1x1 GEMMs move to f16 tensor cores (nsys 2026-11-24:
+    // phead 31.55 ms/frame = GN 11.31 + im2col 9.62 + F32 GEMM 5.8 +
+    // concat/cpy 3.4). Outlier probe FIRST (AGENTS #25): all 17 pyramid
+    // taps on kart 512x512 S=2 measured per-channel max p50 <= 3.75 /
+    // global max 11.55 (/tmp/ph16_probe) — tame, so s=1 like dec16: plain
+    // w16, no highway folding. lev10: CUDA im2col reads F16 directly
+    // (patch 0011), so the island no longer exits at the im2col boundary;
+    // it exits at the three graph outputs (host reads F32). The f32 WEIGHT
+    // tier keeps F32 (tightest tracks floor,
+    // same guard as dec16); CPU keeps its existing path. lev13 vk-2:
+    // Vulkan joins (patch 0013 im2col-f16-src + gn_vk F16 support); its
+    // outlier profile is the same graph/weights as CUDA's probe (max
+    // 11.55, tame). NO_PH16 ctrl stays same-binary.
+    // SCOPE: the tracking graphs t0/t1 reuse these conv helpers on F32
+    // streams — a_ph16 is set ONLY while build_graph_a constructs its
+    // graph, so the island never leaks into them.
+    bool a_ph16 = false;
+    bool ph16() const {
+        static const bool off = getenv("MAPGGML_NO_PH16") != nullptr;
+        return a_ph16 && !off &&
+               (be.name.rfind("CUDA", 0) == 0 ||
+                be.name.rfind("Vulkan", 0) == 0) &&
+               m->meta.dtype != "f32";
+    }
+    // The pi4 encoder residual stream carries DINOv2-style outlier
+    // channels: measured per-channel max p50 1.3 / p99 4030 / max 129739
+    // (probe 2026-11-23) — 2x the F16 max 65504, so raw F16 activations
+    // overflow at block 0 (inf -> NaN). Fix: only the residual HIGHWAY
+    // runs scaled (x/s, s = 4 power of two -> exact; outlier 129739/4 =
+    // 32435 fits with 2x headroom). Every branch starts with LayerNorm,
+    // which is exactly scale-invariant, so all branch math (ln weights,
+    // biases, rope, flash scale, gelu, residual_scales) stays in the TRUE
+    // domain; each branch output is divided by s before the residual add
+    // — folded into the branch-final linear's weight AND bias (w16s;
+    // power-of-two division is exact in F16, and CUDA scale.cu only takes
+    // F32 anyway, so weight folding also saves two scale kernels/block).
+    // The intermediate enc.norm taps leave the scaled domain naturally
+    // (LN renormalizes), so enc.projection needs no exit rescale. F16 is
+    // floating point: a power-of-two global scale is precision-neutral
+    // except values driven into the subnormal range (< ~2.4e-4 here).
+    static constexpr float kF16ActScale = 4.0f;
+    // lev22: island-only weights are staged F16 at LOAD time instead of
+    // being re-cast by in-graph nodes on every inference. Before: w16/w16s
+    // built one CPY node per weight (w16s: SCALE + CPY) INTO the graph, so
+    // each inference re-converted the whole encoder + geometry-decoder stack
+    // (nsys 2026-11-27, teaser 512 S=2: cpy_scalar_contiguous 12.96 ms/run
+    // over 825 launches, of which the weight casts are ~6 ms). Now the
+    // first w16()/w16s() call on such a weight retypes the tensor itself to
+    // F16 (same ne) and returns it — zero graph nodes. finalize_f16_weights
+    // (end of init, after every graph is built) uploads the F16 data ONCE
+    // via a device cast graph built from the SAME cpy / scale+cpy ops over
+    // the old F32 bytes: bit-identical by construction, on every backend.
+    // SCOPE (is_island_weight): only weights whose every consumer is an
+    // island helper. phead conv weights stay on the in-graph cast — the
+    // tracking graphs reuse them on F32 streams, where an F16 weight would
+    // change the F32 GEMM's numerics. Side benefit: the f16 tier's F32
+    // staging copy disappears (VRAM back to the gguf size); CUDA q8_0 keeps
+    // its dequant but stores F16. CUDA only: CPU has no island, and on
+    // Vulkan the default path has no island either (the lever only fires
+    // under --f16-act), where it saved 1.3 ms/frame (-0.6%) against ~81 ms
+    // of load (a host round trip for the non-staged moves), so Vulkan keeps
+    // the in-graph cast; any tier. MAPGGML_NO_F16W=1 is the same-binary
+    // control arm.
+    bool stage16_ok() const {
+        static const bool off = getenv("MAPGGML_NO_F16W") != nullptr;
+        return !off && !weights_final && be.name.rfind("CUDA", 0) == 0;
+    }
+    // ggml_mul_mat ALWAYS returns F32 (ggml.c), so every island GEMM used to
+    // pay TWO output-sized passes: cuBLAS (F16 compute) wrote an F16 temp,
+    // to_fp32_cuda converted it into the F32 dst, and lin16 cast it back to
+    // F16 (nsys 2026-11-27 after lev22a: cpy_scalar_contiguous 6.15 ms +
+    // convert_unary 1.98 ms per run). Patch 0022 lets cuBLAS write an F16
+    // dst directly; the result tensor is retyped F16 BEFORE allocation (the
+    // gallocr sizes nodes at alloc time), so both passes disappear. F16xF16
+    // CUDA GEMMs only (compute type == dst type is the patch's contract);
+    // Vulkan/CPU keep the cast. Bit-identical: the old path was
+    // fp16(f32(f16_result)). MAPGGML_NO_MM16=1 is the same-binary ctrl.
+    bool mm16() const {
+        static const bool off = getenv("MAPGGML_NO_MM16") != nullptr;
+        return !off && be.name.rfind("CUDA", 0) == 0;
+    }
+    // a F16xF16 mul_mat whose result is F16 (preconditions: both F16)
+    ggml_tensor* mul_mat_f16(ggml_context* ctx, ggml_tensor* a,
+                             ggml_tensor* b) const {
+        ggml_tensor* r = ggml_mul_mat(ctx, a, b);
+        if (mm16()) retype_f16(r);
+        return r;
+    }
+    static void retype_f16(ggml_tensor* t) {
+        t->type = GGML_TYPE_F16;
+        t->nb[0] = sizeof(ggml_fp16_t);
+        t->nb[1] = t->nb[0] * t->ne[0];
+        t->nb[2] = t->nb[1] * t->ne[1];
+        t->nb[3] = t->nb[2] * t->ne[2];
+    }
+    static bool starts_with(const char* s, const char* p) {
+        return strncmp(s, p, strlen(p)) == 0;
+    }
+    // encoder blocks (incl. their highway proj/fc2), the enc.norm taps and
+    // the geometry decoder blocks — all consumed through block4_16 / ln16 /
+    // lin16 only, and only while their island is on (enc16 / dec16).
+    static bool is_island_weight(const char* name) {
+        return starts_with(name, "enc.blocks.") ||
+               starts_with(name, "enc.norm.") ||
+               starts_with(name, "gdec.frame_block.") ||
+               starts_with(name, "gdec.global_block.") ||
+               starts_with(name, "gdec.readout.");
+    }
+    // retype t to F16 in place. buffer/data MUST stay set (pointing at
+    // the old F32 bytes): the graph's ggml_gallocr_alloc_graph at the end of
+    // the build allocates any leaf with data==NULL into ITS pool, and the
+    // weight would end up with a pool buffer but a wbuf address (Vulkan
+    // --f16-act: every output wrong while a same-path readback verified
+    // clean). No compute runs before finalize, so the mismatched type is
+    // never read.
+    void stage_f16(ggml_tensor* t, bool hw) const {
+        if (f16_staged.insert(t).second) {
+            retype_f16(t);
+            if (hw) f16_hw.insert(t);
+            return;
+        }
+        // a tensor fetched both plain and pre-divided cannot be served from
+        // one F16 copy — must never happen (lin16 picks one per tensor)
+        if (hw != (f16_hw.count(t) != 0)) {
+            log_error("pi4: weight %s used both plain and highway", t->name);
+        }
+    }
+    ggml_tensor* w16(ggml_context* ctx, ggml_tensor* t) const {
+        if (t->type == GGML_TYPE_F16 && !f16_hw.count(t)) return t;
+        if (t->type == GGML_TYPE_F32 && stage16_ok() &&
+            is_island_weight(t->name)) {
+            stage_f16(t, false);
+            return t;
+        }
+        auto it = w16cache.find(t);
+        if (it != w16cache.end()) return it->second;
+        // quantized weights (q8_0 tier): dequant to F32 first — Vulkan's
+        // cpy has no quant->f16 pipeline (CUDA does; the two-step is
+        // value-identical there: dequant f32 then round to f16).
+        ggml_tensor* t32 = ggml_is_quantized(t->type)
+                               ? ggml_cast(ctx, t, GGML_TYPE_F32) : t;
+        ggml_tensor* c = ggml_cast(ctx, t32, GGML_TYPE_F16);
+        w16cache.emplace(t, c);
+        return c;
+    }
+    // F16 cast of t pre-divided by kF16ActScale (exact: power of two).
+    // Scale in F32 first — CUDA scale.cu asserts src0 is F32.
+    ggml_tensor* w16s(ggml_context* ctx, ggml_tensor* t) const {
+        if (t->type == GGML_TYPE_F16 && f16_hw.count(t)) return t;
+        if (t->type == GGML_TYPE_F32 && stage16_ok() &&
+            is_island_weight(t->name)) {
+            stage_f16(t, true);
+            return t;
+        }
+        auto it = w16scache.find(t);
+        if (it != w16scache.end()) return it->second;
+        ggml_tensor* t32 = t->type == GGML_TYPE_F32
+                               ? t : ggml_cast(ctx, t, GGML_TYPE_F32);
+        ggml_tensor* c = ggml_cast(
+            ctx, ggml_scale(ctx, t32, 1.0f / kF16ActScale), GGML_TYPE_F16);
+        w16scache.emplace(t, c);
+        return c;
+    }
+    ggml_tensor* ln16(ggml_context* ctx, ggml_tensor* x, ggml_tensor* nw,
+                      ggml_tensor* nb, float eps = kEpsLN) const {
+        return ggml_add(ctx, ggml_mul(ctx, ggml_norm(ctx, x, eps),
+                                      w16(ctx, nw)), w16(ctx, nb));
+    }
+    // highway=true folds 1/kF16ActScale into weight+bias so the output
+    // lands directly in the scaled highway domain (branch-final linears).
+    ggml_tensor* lin16(ggml_context* ctx, ggml_tensor* x, ggml_tensor* w_,
+                       ggml_tensor* b, bool highway = false) const {
+        // x is F16 here; weights are F16 in the gguf (f16 tier) or cast
+        // once (f32 tier). f16xf16 mul_mat -> tensor cores. ggml_mul_mat
+        // ALWAYS returns F32 (even for f16xf16), so cast the result back
+        // to F16 once per lin — the island's only per-call activation
+        // cast besides the flash-attn output (both are output-sized, not
+        // input-sized like the failed per-call-input-cast experiment).
+        ggml_tensor* w16_ = highway ? w16s(ctx, w_) : w16(ctx, w_);
+        const int64_t kn = x->ne[1] * x->ne[2] * x->ne[3];
+        ggml_tensor* x2 = ggml_reshape_2d(ctx, x, x->ne[0], kn);
+        // F16 result directly on CUDA (patch 0022), else cast F32 -> F16
+        ggml_tensor* r = mul_mat_f16(ctx, w16_, x2);
+        if (r->type != GGML_TYPE_F16) r = ggml_cast(ctx, r, GGML_TYPE_F16);
+        ggml_tensor* out = ggml_reshape_4d(ctx, r, w16_->ne[1], x->ne[1],
+                                           x->ne[2], x->ne[3]);
+        if (b) {
+            out = ggml_add(ctx, out, ggml_reshape_4d(
+                ctx, highway ? w16s(ctx, b) : w16(ctx, b),
+                w16_->ne[1], 1, 1, 1));
+        }
+        return out;
+    }
+    // attention4 with F16 activations; flash_attn_ext returns F32, so the
+    // proj input is cast back once per attention (the only island-internal
+    // activation cast; K/V were F16 inside flash anyway). Encoder flavor:
+    // qk_norm=false, cos64 periodic rope. Decoder flavor (lev8): qk_norm
+    // (LN(dh) eps 1e-5 on q/k) + grid rope (cos_y != null) or no rope
+    // (global blocks). highway folds 1/kF16ActScale into the proj w/b —
+    // TRUE for the encoder's scaled highway, FALSE for the decoder (s=1).
+    ggml_tensor* attention4_16(ggml_context* ctx, ggml_tensor* x, int dim,
+                               int heads, const std::string& p,
+                               ggml_tensor* cos64, ggml_tensor* sin64,
+                               int T, int B, bool qk_norm = false,
+                               ggml_tensor* cos_y = nullptr,
+                               ggml_tensor* sin_y = nullptr,
+                               ggml_tensor* cos_x = nullptr,
+                               ggml_tensor* sin_x = nullptr,
+                               bool highway = true) const {
+        const int dh_l = dim / heads;
+        ggml_tensor* q = lin16(ctx, x, w((p + ".attn.q.weight").c_str()),
+                               w((p + ".attn.q.bias").c_str()));
+        ggml_tensor* k = lin16(ctx, x, w((p + ".attn.k.weight").c_str()),
+                               w((p + ".attn.k.bias").c_str()));
+        ggml_tensor* v = lin16(ctx, x, w((p + ".attn.v.weight").c_str()),
+                               w((p + ".attn.v.bias").c_str()));
+        q = ggml_reshape_4d(ctx, q, dh_l, heads, T, B);
+        k = ggml_reshape_4d(ctx, k, dh_l, heads, T, B);
+        v = ggml_reshape_4d(ctx, v, dh_l, heads, T, B);
+        if (qk_norm) {
+            q = ln16(ctx, q, w((p + ".attn.q_norm.weight").c_str()),
+                     w((p + ".attn.q_norm.bias").c_str()), 1e-5f);
+            k = ln16(ctx, k, w((p + ".attn.k_norm.weight").c_str()),
+                     w((p + ".attn.k_norm.bias").c_str()), 1e-5f);
+        }
+        if (cos64) {
+            q = lean_rope() ? rope_lean(ctx, q, dh_l, cos64, sin64)
+                            : rope_apply(ctx, q, dh_l, cos64, sin64);
+            k = lean_rope() ? rope_lean(ctx, k, dh_l, cos64, sin64)
+                            : rope_apply(ctx, k, dh_l, cos64, sin64);
+        } else if (cos_y) {
+            q = rope_grid(ctx, q, cos_y, sin_y, cos_x, sin_x);
+            k = rope_grid(ctx, k, cos_y, sin_y, cos_x, sin_x);
+        }
+        q = ggml_cont(ctx, ggml_permute(ctx, q, 0, 2, 1, 3));
+        k = ggml_cont(ctx, ggml_permute(ctx, k, 0, 2, 1, 3));
+        v = ggml_cont(ctx, ggml_permute(ctx, v, 0, 2, 1, 3));
+        // flash_attn requires F32 Q (fattn-common.cuh assert); K/V stay
+        // F16 — the kernels use them natively (the F32 path converts
+        // internally anyway, so the island saves that conversion).
+        q = ggml_cast(ctx, q, GGML_TYPE_F32);
+        ggml_tensor* o = ggml_flash_attn_ext(ctx, q, k, v, nullptr,
+                                             1.0f / std::sqrt((float)dh_l),
+                                             0.0f, 0.0f);
+        o = ggml_cast(ctx, o, GGML_TYPE_F16);
+        o = ggml_reshape_3d(ctx, o, dim, T, B);
+        // proj weight/bias carry 1/s when highway (encoder); the decoder
+        // runs s=1 and takes the plain cast
+        return lin16(ctx, o, w((p + ".attn.proj.weight").c_str()),
+                     w((p + ".attn.proj.bias").c_str()), highway);
+    }
+    // block4 encoder flavor (qk_norm=false, cos64 rope, residual_scales
+    // on both branches, no gates/mod) with F16 activations end-to-end.
+    // lev8 decoder flavor: qk_norm=true, grid rope or none, gates = the
+    // F16-cast TimeGates {3072,1,1} (dimensionless ~1 factors — they
+    // commute with any highway scale; the decoder runs s=1 anyway).
+    ggml_tensor* block4_16(ggml_context* ctx, ggml_tensor* x,
+                           const std::string& p, int dim, int heads,
+                           ggml_tensor* cos64, ggml_tensor* sin64,
+                           int T, int B, float eps = 1e-5f,
+                           bool qk_norm = false,
+                           ggml_tensor* cos_y = nullptr,
+                           ggml_tensor* sin_y = nullptr,
+                           ggml_tensor* cos_x = nullptr,
+                           ggml_tensor* sin_x = nullptr,
+                           ggml_tensor* gates = nullptr,
+                           bool highway = true) const {
+        ggml_tensor* h = ln16(ctx, x, w((p + ".norm1.weight").c_str()),
+                              w((p + ".norm1.bias").c_str()), eps);
+        h = attention4_16(ctx, h, dim, heads, p, cos64, sin64, T, B,
+                          qk_norm, cos_y, sin_y, cos_x, sin_x, highway);
+        ggml_tensor* scw = w16(ctx, w((p + ".residual_scales").c_str()));
+        ggml_tensor* sc0 = ggml_view_3d(ctx, scw, dim, 1, 1, scw->nb[1],
+                                        scw->nb[2], 0);
+        h = ggml_mul(ctx, h, sc0);
+        if (gates) {
+            ggml_tensor* gs = ggml_view_3d(ctx, gates, dim, 1, 1, gates->nb[1],
+                                           gates->nb[2], 0);
+            h = ggml_mul(ctx, h, gs);              // attention_scale
+        }
+        ggml_tensor* x1 = ggml_add(ctx, x, h);
+        ggml_tensor* f = ln16(ctx, x1, w((p + ".norm2.weight").c_str()),
+                              w((p + ".norm2.bias").c_str()), eps);
+        f = lin16(ctx, f, w((p + ".mlp.fc1.weight").c_str()),
+                  w((p + ".mlp.fc1.bias").c_str()));
+        f = ggml_gelu_erf(ctx, f);
+        // fc2 weight/bias carry 1/s when highway (encoder); decoder s=1
+        f = lin16(ctx, f, w((p + ".mlp.fc2.weight").c_str()),
+                  w((p + ".mlp.fc2.bias").c_str()), highway);
+        ggml_tensor* sc1 = ggml_view_3d(ctx, scw, dim, 1, 1, scw->nb[1],
+                                        scw->nb[2],
+                                        dim * ggml_type_size(scw->type));
+        f = ggml_mul(ctx, f, sc1);
+        if (gates) {
+            ggml_tensor* gff = ggml_view_3d(ctx, gates, dim, 1, 1,
+                                            gates->nb[1], gates->nb[2],
+                                            dim * ggml_type_size(gates->type));
+            f = ggml_mul(ctx, f, gff);             // feedforward_scale
+        }
+        ggml_tensor* x2 = ggml_add(ctx, x1, f);
+        if (gates) {
+            // output_scale wraps the WHOLE block output (outside the
+            // residual) — dimensionless, so the highway domain survives
+            ggml_tensor* go = ggml_view_3d(ctx, gates, dim, 1, 1,
+                                           gates->nb[1], gates->nb[2],
+                                           2 * dim * ggml_type_size(gates->type));
+            x2 = ggml_mul(ctx, x2, go);
+        }
+        return x2;
+    }
+
+    // SpatialCondition (official decoder.py): LN(geometry, eps 1e-5) ->
+    // Linear 1024->256 + time_encoding[step] -> Linear 64->256 (broadcast
+    // over the token axis) -> SiLU -> Linear 256->4096 -> chunk(4, -1).
+    // mod[0]/mod[2] are returned as (1 + scale) so block4 applies the
+    // official (1+m)*ln(x)+b with one mul + one add. geometry {C, T, B}.
+    void spatial_condition(ggml_context* ctx, ggml_tensor* geometry,
+                           const std::string& p, int step,
+                           ggml_tensor* mod[4]) const {
+        const int64_t T = geometry->ne[1], B = geometry->ne[2];
+        ggml_tensor* g = ln(ctx, geometry,
+                            w((p + ".geometry.0.weight").c_str()),
+                            w((p + ".geometry.0.bias").c_str()), 1e-5f);
+        g = lin(ctx, g, w((p + ".geometry.1.weight").c_str()),
+                w((p + ".geometry.1.bias").c_str()));          // {256, T, B}
+        ggml_tensor* enc = w((p + ".time_encoding").c_str());  // {64, steps}
+        ggml_tensor* row = ggml_view_3d(ctx, enc, 64, 1, 1, enc->nb[1],
+                                        enc->nb[2],
+                                        (size_t)step * 64 * sizeof(float));
+        ggml_tensor* t = lin(ctx, row, w((p + ".time.weight").c_str()),
+                             w((p + ".time.bias").c_str()));   // {256, 1, 1}
+        g = ggml_silu(ctx, ggml_add(ctx, g, t));
+        g = lin(ctx, g, w((p + ".output.1.weight").c_str()),
+                w((p + ".output.1.bias").c_str()));            // {4096, T, B}
+        for (int i = 0; i < 4; i++)
+            mod[i] = ggml_view_3d(ctx, g, 1024, T, B, g->nb[1], g->nb[2],
+                                  (size_t)i * 1024 * sizeof(float));
+        mod[0] = ggml_add(ctx, mod[0], in_one4);
+        mod[2] = ggml_add(ctx, mod[2], in_one4);
+    }
+
+    // REPLICATE-padded conv3x3: manual 1-px edge replication (ggml conv2d
+    // zero-pads), then a stride-1 zero-pad-free conv.
+    ggml_tensor* pad_replicate(ggml_context* ctx, ggml_tensor* x) const {
+        // x {W, H, Cc, N} -> {W+2, H+2, Cc, N} (edges replicate, corners too)
+        const int64_t W4 = x->ne[0], H4 = x->ne[1];
+        ggml_tensor* left = ggml_cont(ctx, ggml_view_4d(
+            ctx, x, 1, H4, x->ne[2], x->ne[3], x->nb[1], x->nb[2], x->nb[3], 0));
+        ggml_tensor* right = ggml_cont(ctx, ggml_view_4d(
+            ctx, x, 1, H4, x->ne[2], x->ne[3], x->nb[1], x->nb[2], x->nb[3],
+            (W4 - 1) * x->nb[0]));
+        ggml_tensor* mid = ggml_concat(ctx, ggml_concat(ctx, left, x, 0),
+                                       right, 0);             // {W+2, H, Cc, N}
+        ggml_tensor* top = ggml_cont(ctx, ggml_view_4d(
+            ctx, mid, W4 + 2, 1, x->ne[2], x->ne[3], mid->nb[1], mid->nb[2],
+            mid->nb[3], 0));
+        ggml_tensor* bot = ggml_cont(ctx, ggml_view_4d(
+            ctx, mid, W4 + 2, 1, x->ne[2], x->ne[3], mid->nb[1], mid->nb[2],
+            mid->nb[3], (size_t)(H4 - 1) * mid->nb[1]));
+        return ggml_concat(ctx, ggml_concat(ctx, top, mid, 1), bot, 1);
+    }
+
+    // im2col+GEMM conv with the im2col dst matched to the weight type on
+    // CUDA/Vulkan: with F16 weights the mul_mat consumes f16-rounded
+    // activations ANYWAY (it casts the F32 im2col to f16 internally), so
+    // gathering straight into F16 is value-identical at the GEMM input
+    // while halving the im2col write traffic and deleting the lossless
+    // f16->f32->f16 round trip (same pathology patch 0004 fixed for the
+    // refiner deep gather). Both backends' im2col kernels take F32 input
+    // and round float->half on store, exactly like the mul_mat cast.
+    // F32 weights (f32 tier / CUDA q8_0 dequant staging) and CPU keep the
+    // base F32 path. Activations/GN stay F32 — no island type rules apply.
+    ggml_tensor* conv_2d_p16(ggml_context* ctx, ggml_tensor* w_,
+                             ggml_tensor* in, int s0, int s1, int p0,
+                             int p1, int d0 = 1, int d1 = 1,
+                             ggml_type out_type = GGML_TYPE_F32) const {
+        const bool gpu = be.name.rfind("CUDA", 0) == 0 ||
+                         be.name.rfind("Vulkan", 0) == 0;
+        if (!gpu || w_->type != GGML_TYPE_F16)
+            return conv_2d_f32(ctx, w_, in, s0, s1, p0, p1, d0, d1);
+        // im2col boundary: CUDA reads F16 directly (patch 0011, i2c16);
+        // Vulkan's kernel still reads F32 only
+        if (in->type == GGML_TYPE_F16 && !i2c16())
+            in = ggml_cast(ctx, in, GGML_TYPE_F32);
+        ggml_tensor* im2col = ggml_im2col(ctx, w_, in, s0, s1, p0, p1, d0, d1,
+                                          true, GGML_TYPE_F16);
+        ggml_tensor* r = mul_mat_f16(
+            ctx,
+            ggml_reshape_2d(ctx, im2col, im2col->ne[0],
+                            im2col->ne[3] * im2col->ne[2] * im2col->ne[1]),
+            ggml_reshape_2d(ctx, w_,
+                            w_->ne[0] * w_->ne[1] * w_->ne[2], w_->ne[3]));
+        // lev22: F16 GEMM output on CUDA (patch 0022) -> no output cast
+        if (out_type == GGML_TYPE_F32 && r->type == GGML_TYPE_F16)
+            r = ggml_cast(ctx, r, GGML_TYPE_F32);
+        r = ggml_reshape_4d(ctx, r, im2col->ne[1], im2col->ne[2],
+                            im2col->ne[3], w_->ne[3]);
+        // lev9: cast the OUTPUT before the permute+cont so the full-tensor
+        // copy runs F16 (output-sized casts are cheap — AGENTS #24a)
+        if (out_type != GGML_TYPE_F32 && r->type != out_type)
+            r = ggml_cast(ctx, r, out_type);
+        return ggml_cont(ctx, ggml_permute(ctx, r, 0, 1, 3, 2));
+    }
+
+    ggml_tensor* conv3x3_rep(ggml_context* ctx, ggml_tensor* x,
+                             const std::string& p) const {
+        ggml_tensor* xp = pad_replicate(ctx, x);
+        // CUDA im2col takes F16 input directly (patch 0011); Vulkan's
+        // kernel still reads F32 only — its phead f16 island exits here
+        if (xp->type == GGML_TYPE_F16 && !i2c16()) {
+            xp = ggml_cast(ctx, xp, GGML_TYPE_F32);
+        }
+        // lev5: F16 weight -> conv_2d_p16 im2col-F16-output + f16 GEMM
+        // (halves the 9x im2col write traffic; activation already F32).
+        // lev9: ph16 also takes the F16-weight path and keeps the OUTPUT
+        // F16 (the permute+cont copy halves; the stream stays in-island).
+        ggml_tensor* wt = w((p + ".weight").c_str());
+        if (conv16() || ph16()) wt = w16(ctx, wt);
+        ggml_tensor* r = conv_2d_p16(ctx, wt, xp, 1, 1, 0, 0, 1, 1,
+                                     ph16() ? GGML_TYPE_F16 : GGML_TYPE_F32);
+        ggml_tensor* b = w((p + ".bias").c_str());
+        if (r->type == GGML_TYPE_F16) b = w16(ctx, b);
+        return ggml_add(ctx, r, bias4(ctx, b, r->ne[2]));
+    }
+
+    // lev13 vk-1: Vulkan group_norm runs ONE workgroup per group
+    // (group_norm.comp); at groups=1 the phead's finest taps reduce
+    // 262144 elements on a single block (perf logger: 18 GN calls =
+    // 32 ms/frame, ~1.8 ms each — the CUDA twin of this was the lev10
+    // GN-mb fix, patch 0011). Builder-side decomposition, NO ggml patch:
+    // reshape each group to a {B, R} row (B = power-of-two chunk count)
+    // and tree-reduce with log2(R) parallel ADDs (view_2d halves), then
+    // mean/var via E[x^2]-mean^2 (f32 accum, same single-pass formula as
+    // the CUDA mb kernel) and broadcast-normalize. Every ADD is a
+    // full-grid elementwise kernel -> occupancy instead of one block.
+    // pi4-only (conv_residual); pi3x's res_block_conv stays untouched.
+    // MAPGGML_NO_GNVK=1 restores ggml_group_norm (same-binary A/B ctrl).
+    ggml_tensor* gn_vk(ggml_context* ctx, ggml_tensor* x, int n_groups,
+                       float eps) const {
+        static const bool off = getenv("MAPGGML_NO_GNVK") != nullptr;
+        const int64_t n = ggml_nelements(x);
+        // the halving tree needs n/S to be a power of two (odd R would
+        // drop the remainder row); non-pow2 shapes fall back.
+        const int64_t npf = n / (x->ne[3] > 0 ? x->ne[3] : 1);
+        if (off || be.name.rfind("Vulkan", 0) != 0 || n_groups != 1 ||
+            n < 8192 || eps != 1e-5f || (npf & (npf - 1)) != 0 ||
+            (x->type != GGML_TYPE_F32 && x->type != GGML_TYPE_F16))
+            return ggml_group_norm(ctx, x, n_groups, eps);
+        // lev13 vk-2: F16 island input — the tree ALWAYS reduces in F32
+        // (ggml_add returns F32 anyway); the stats cast back to the input
+        // type for the final normalize, mirroring the CUDA f16 GN shader
+        // (f32 accumulation, half store — patch 0005/0011 semantics).
+        const bool h = x->type == GGML_TYPE_F16;
+        ggml_tensor* xc = ggml_is_contiguous(x) ? x : ggml_cont(ctx, x);
+        if (h) xc = ggml_cast(ctx, xc, GGML_TYPE_F32);
+        // power-of-two chunk count B <= 4096; R = n/(B*S) tree-reduced
+        // to 1 PER FRAME — the S axis is carried through every view so
+        // the stats stay {1,1,S} (GN(1,C) normalizes each frame's whole
+        // tensor independently; collapsing S would mix the frames).
+        const int64_t S = x->ne[3];
+        int64_t B = 1;
+        while (B * 2 <= n / S && B < 4096) B *= 2;
+        const int64_t R = n / (B * S);
+        auto tree_sum = [&](ggml_tensor* t) {
+            ggml_tensor* s = ggml_reshape_3d(ctx, t, B, R, S);
+            for (int64_t r = R; r > 1; r /= 2) {
+                ggml_tensor* v = ggml_view_3d(ctx, s, B, r / 2, S,
+                    s->nb[1], s->nb[2], 0);
+                ggml_tensor* u = ggml_view_3d(ctx, s, B, r / 2, S,
+                    s->nb[1], s->nb[2], (r / 2) * s->nb[1]);
+                s = ggml_add(ctx, v, u);
+            }
+            // s = {B,1,S} chunk partials -> reduce B to ONE row/frame
+            s = ggml_reshape_3d(ctx, s, 1, B, S);
+            for (int64_t b = B; b > 1; b /= 2) {
+                ggml_tensor* v = ggml_view_3d(ctx, s, 1, b / 2, S,
+                    s->nb[1], s->nb[2], 0);
+                ggml_tensor* u = ggml_view_3d(ctx, s, 1, b / 2, S,
+                    s->nb[1], s->nb[2], (b / 2) * s->nb[1]);
+                s = ggml_add(ctx, v, u);
+            }
+            return s;   // {1,1,S}: per-frame total sum, f32
+        };
+        ggml_tensor* sum = tree_sum(xc);
+        ggml_tensor* sq = ggml_mul(ctx, xc, xc);
+        ggml_tensor* sumsq = tree_sum(sq);
+        ggml_tensor* mean = ggml_scale(ctx, sum, 1.0f / (float)(n / S));
+        // var = E[x^2] - mean^2 (f32; the CUDA mb kernel's formula)
+        ggml_tensor* var = ggml_sub(ctx,
+            ggml_scale(ctx, sumsq, 1.0f / (float)(n / S)),
+            ggml_mul(ctx, mean, mean));
+        // this ggml has no rsqrt/add_scalar: 1/sqrt(var+eps) via the
+        // in_eps4 constant input (created+uploaded per graph, in_one4
+        // pattern); {1,1,1,1} broadcasts over the {1,1,1,S} stats.
+        // numerator 1.0 derived from eps*1e5 (in_one4 belongs to the
+        // MAIN graph's buffer — cross-graph refs are forbidden).
+        ggml_tensor* one = ggml_scale(ctx, in_eps4, 1.0e5f);
+        // ggml_div requires can_repeat(denom, numer). Broadcast the 1.0
+        // numerator to the stats' {1,1,1,S} with REPEAT — reshape cannot
+        // grow a 1-element tensor (graph A is S=1 so it slipped through;
+        // t0's motion branch is S=2 and asserted). Denominator shaped 4D
+        // too so can_repeat holds dim-by-dim.
+        ggml_tensor* denom = ggml_reshape_4d(ctx,
+            ggml_sqrt(ctx, ggml_add(ctx, var, in_eps4)), 1, 1, 1, S);
+        ggml_tensor* scale = ggml_div(ctx,
+            ggml_repeat(ctx, one, denom), denom);
+        // {1,1,S} per-frame stats -> {1,1,1,S} broadcast over {W,H,C,S}
+        mean = ggml_reshape_4d(ctx, mean, 1, 1, 1, S);
+        scale = ggml_reshape_4d(ctx, scale, 1, 1, 1, S);
+        if (h) {
+            mean = ggml_cast(ctx, mean, GGML_TYPE_F16);
+            scale = ggml_cast(ctx, scale, GGML_TYPE_F16);
+        }
+        return ggml_mul(ctx, ggml_sub(ctx, x, mean), scale);
+    }
+
+    // Pi4 ConvResidual (layers.py): GN(1,C)+affine -> ReLU -> conv3x3(rep)
+    // -> GN(C/32,C)+affine -> ReLU -> conv3x3(rep); residual add.
+    // Under --f16-act on CUDA/Vulkan the GN/affine/ReLU/pad chain runs as
+    // an F16 island (GN is the phead's dominant op: ~1.8 ms/call f32 on
+    // Vulkan, f32 accumulation inside the shader on both backends — CUDA
+    // patch 0005 / Vulkan patch 0008). On CUDA the island no longer exits
+    // at the im2col boundary (patch 0011 reads F16); Vulkan still exits
+    // there and at the residual add. Under ph16
+    // (lev9, CUDA default) the residual HIGHWAY stays F16 too — x arrives
+    // F16 and the exit cast is skipped (probe: global max 11.55, s=1).
+    ggml_tensor* conv_residual(ggml_context* ctx, ggml_tensor* x,
+                               const std::string& p) const {
+        const int64_t Cc = x->ne[2];
+        const bool isl = f16a() || ph16();
+        ggml_tensor* xi = (isl && x->type != GGML_TYPE_F16)
+                              ? ggml_cast(ctx, x, GGML_TYPE_F16) : x;
+        auto gnw = [&](const char* n) {
+            ggml_tensor* t = w(n);
+            return isl ? w16(ctx, t) : t;
+        };
+        ggml_tensor* a = gn_vk(ctx, xi, 1, 1e-5f);
+        a = ggml_mul(ctx, a, ggml_reshape_4d(
+            ctx, gnw((p + ".layers.0.weight").c_str()), 1, 1, Cc, 1));
+        a = ggml_add(ctx, a, bias4(ctx, gnw((p + ".layers.0.bias").c_str()), Cc));
+        a = ggml_relu(ctx, a);
+        a = conv3x3_rep(ctx, a, p + ".layers.2");
+        if (isl && a->type != GGML_TYPE_F16)
+            a = ggml_cast(ctx, a, GGML_TYPE_F16);
+        a = gn_vk(ctx, a, Cc / 32, 1e-5f);
+        a = ggml_mul(ctx, a, ggml_reshape_4d(
+            ctx, gnw((p + ".layers.3.weight").c_str()), 1, 1, Cc, 1));
+        a = ggml_add(ctx, a, bias4(ctx, gnw((p + ".layers.3.bias").c_str()), Cc));
+        a = ggml_relu(ctx, a);
+        a = conv3x3_rep(ctx, a, p + ".layers.5");
+        if (isl && !ph16()) a = ggml_cast(ctx, a, GGML_TYPE_F32);
+        return ggml_add(ctx, x, a);
+    }
+
+    // Multi-channel PixelShuffle(2): {W, H, 4*Co, N} -> {2W, 2H, Co, N}.
+    // The existing pixel_shuffle helper only handles ONE output channel
+    // (c2 == r*r, the pi3 LinearPts3d case). Here the channel dim is
+    // co*4 + i*2 + j (i = y phase, j = x phase), so the spatial interleave
+    // is built from 4 phase-group views + reshape/permute pairs:
+    //   x-interleave: cat(g_i0,g_i1,0) reshaped {W,2,H,Co} (j = addr/W % 2)
+    //                 then permute (j fastest) -> [g0(0),g1(0),g0(1),...]
+    //   y-interleave: same trick on rows -> [r=2y'+i]
+    ggml_tensor* pixel_shuffle2(ggml_context* ctx, ggml_tensor* a) const {
+        const int64_t W4 = a->ne[0], H4 = a->ne[1];
+        const int64_t Co = a->ne[2] / 4;
+        const int64_t N = a->ne[3];
+        ggml_tensor* g[2][2];
+        for (int i = 0; i < 2; i++)
+            for (int j = 0; j < 2; j++)
+                // torch PixelShuffle(2): out[c, y, x] = in[c*4 + (y%2)*2 + x%2,
+                // y/2, x/2] — the phase plane for output channel c lives at
+                // input channels {c*4 + phase} (c-major), i.e. a stride-4
+                // view over ne2 (NOT a contiguous phase*Co block).
+                g[i][j] = ggml_cont(ctx, ggml_view_4d(
+                    ctx, a, W4, H4, Co, N, a->nb[1], a->nb[2] * 4, a->nb[3],
+                    (size_t)(i * 2 + j) * a->nb[2]));
+        ggml_tensor* xc[2];
+        for (int i = 0; i < 2; i++) {
+            ggml_tensor* u = ggml_reshape_4d(ctx,
+                ggml_concat(ctx, g[i][0], g[i][1], 0), W4, 2, H4, Co);
+            xc[i] = ggml_cont(ctx, ggml_reshape_4d(
+                ctx, ggml_cont(ctx, ggml_permute(ctx, u, 1, 0, 2, 3)),
+                2 * W4, H4, Co, N));
+        }
+        ggml_tensor* v = ggml_reshape_4d(ctx,
+            ggml_concat(ctx, xc[0], xc[1], 1), 2 * W4, H4, 2, Co);
+        return ggml_cont(ctx, ggml_reshape_4d(
+            ctx, ggml_cont(ctx, ggml_permute(ctx, v, 0, 2, 1, 3)),
+            2 * W4, 2 * H4, Co, N));
+    }
+
+    // upsample_block: conv3x3(in->4*out, rep-pad) -> PixelShuffle(2) ->
+    // conv3x3(out->out, rep-pad).
+    ggml_tensor* resampler(ggml_context* ctx, ggml_tensor* x,
+                           const std::string& p) const {
+        ggml_tensor* a = conv3x3_rep(ctx, x, p + ".0");
+        a = pixel_shuffle2(ctx, ggml_cont(ctx, a));
+        return conv3x3_rep(ctx, a, p + ".2");
+    }
+
+    ggml_tensor* conv1x1_p(ggml_context* ctx, ggml_tensor* x,
+                           const std::string& p) const {
+        // lev9: ph16 takes the F16-weight + F16-output path; conv_2d_p16
+        // casts the F16 activation to F32 at the im2col boundary itself.
+        ggml_tensor* wt = w((p + ".weight").c_str());
+        if (ph16()) wt = w16(ctx, wt);
+        ggml_tensor* r = conv_2d_p16(ctx, wt, x, 1, 1, 0, 0, 1, 1,
+                                     ph16() ? GGML_TYPE_F16 : GGML_TYPE_F32);
+        ggml_tensor* b = w((p + ".bias").c_str());
+        if (r->type == GGML_TYPE_F16) b = w16(ctx, b);
+        return ggml_add(ctx, r, bias4(ctx, b, r->ne[2]));
+    }
+
+    bool init(const GGUFModel& model, Backend be_, int s, int h, int w,
+              const RuntimeOptions& opts_) override;
+    // opt into CUDA dequant staging (see the hook comment in Impl): pi4's
+    // deep stack + massive activations chaotically amplify MMQ's q8_1
+    // activation-quantization noise on degenerate inputs. The CPU side is
+    // covered by cpu_dequant_prefixes() (Hiera encoder = "enc.blocks"; NOT
+    // "enc.", which would also stage the encoder->decoder projection).
+    bool dequant_quant_on_cuda() const override { return true; }
+    std::vector<const char*> cpu_dequant_prefixes() const override {
+        return {"enc.blocks"};
+    }
+    bool build_main();
+    // lev22: after every graph is built, replace the in-graph weight casts
+    // retyped by w16() with load-time F16 data (see w16)
+    bool finalize_f16_weights();
+    bool build_graph_a();
+    bool build_graph_b();
+    bool run(const float* imgs, VGGTOutputs& out) override;
+
+    // sparse-refiner helpers (defined out-of-line below)
+    // submanifold conv3x3x3 via 27 get_rows + strided (C,C)-slice mul_mats
+    ggml_tensor* submconv(ggml_context* ctx, ggml_tensor* x, int level,
+                          const std::string& p);
+    ~Pi4Impl() override;
+    // SparseResidual body: silu(LN(x, eps 1e-6)) -> conv -> silu -> conv -> +x
+    ggml_tensor* residual_body(ggml_context* ctx, ggml_tensor* x, int level,
+                               const std::string& p);
+    // lev23: x {C, cap} + the sentinel zero row as a cpy straight into the
+    // first cap rows of the persistent `full` {C, cap+1} (whose last row is
+    // zero for the lifetime of graph B). Replaces cast + ggml_concat.
+    ggml_tensor* aug_cpy(ggml_context* ctx, ggml_tensor* x, ggml_tensor* full);
+    // the per-level f16 conv source {kCh[level], al(level)+1}, created on
+    // first use (inside build_graph_b, before bbuf is allocated)
+    ggml_tensor* aug16(int level);
+    // host phase 1: rebuild per-level active sets from the current
+    // log-depth field (pure host compute, no backend writes). Must run
+    // BEFORE the capacity decision so n_alive[] is known.
+    bool build_refiner_slots(const std::vector<float>& log_depth);
+    // host phase 2: fill neighbor/pool/upsample indices + features. Must
+    // run AFTER graph B's capacity is finalized: missing-neighbor
+    // sentinels address the zero row at index gb_caps[l].
+    bool fill_refiner_indices(const std::vector<float>& log_depth,
+                              const std::vector<float>& rays_x,
+                              const std::vector<float>& rays_y);
+    // upload the host index buffers into graph B's input tensors
+    void upload_refiner_indices();
+    // b_cond is frame-invariant across the 3 refiner iterations: transpose
+    // + upload once per frame (and again whenever graph B is rebuilt)
+    void upload_cond();
+    // tracking (phase 2): static graphs built once at init (fixed shapes),
+    // run_tracker drives the 5-iteration RAFT loop after the motion tokens
+    // are read out of the main graph.
+    bool build_graph_t0();
+    bool build_graph_t1();
+    bool run_tracker(VGGTOutputs& out);
+    // bilinear warp gather indices/weights from the current flow (host);
+    // align_corners=True cancels warp()'s grid normalization, so sampling
+    // happens at pixel coords (x+fx, y+fy) with ZERO padding outside.
+    void fill_warp_indices();
+    // convex-upsample static 3x3 neighbor rows + bicubic pos-embed rows
+    void build_trk_static_tables();
+    // Keys A=-0.75 bicubic kernel, non-antialias (same kernel as Pi3Impl's
+    // cubic_w_nonaa, verified 2.4e-7 vs F.interpolate(antialias=False))
+    static float cubic_w_nonaa(float t) {
+        const float at = std::fabs(t);
+        if (at <= 1.0f) return (1.25f * at - 2.25f) * at * at + 1.0f;
+        if (at < 2.0f)
+            return ((-0.75f * at + 3.75f) * at - 6.0f) * at + 3.0f;
+        return 0.0f;
+    }
+    ggml_tensor* rgb_residual(ggml_context* ctx, ggml_tensor* x,
+                              const std::string& p, int k, int stride);
+    // N-aware PixelShuffle(2): the shared pixel_shuffle2 folds the batch
+    // into Co (reshape targets drop ne3) and only works at N=1; the
+    // tracking pyramid/convex upsample run batched over S frames.
+    ggml_tensor* pixel_shuffle2n(ggml_context* ctx, ggml_tensor* a) const;
+    ggml_tensor* convex_upsample(ggml_context* ctx, ggml_tensor* field,
+                                 ggml_tensor* weights);
+    // motion mask (p2s7): static tables + single-frame Hiera graph + host
+    // driver (per-frame 1024 resize/upload, sigmoid readout, lift_tracks)
+    void build_mm_static_tables();
+    bool build_graph_mm();
+    bool run_mmask(const float* imgs, VGGTOutputs& out);
+    // one Hiera block: x {W,H,C,1} -> {Ho,Ho,odim,1}; win=0 = global attn
+    ggml_tensor* hiera_block(ggml_context* ctx, ggml_tensor* x, int idx,
+                             int dim, int odim, int nheads, int win, bool ds,
+                             ggml_tensor* pidx, ggml_tensor* uidx, int Ho);
+};
+
+// -----------------------------------------------------------------
+// Pi4Impl implementation (out-of-line: the struct above is the header part).
+
+VGGTRuntime::Pi4Impl::~Pi4Impl() {
+    free_graph_b();
+    if (agalloc) { ggml_gallocr_free(agalloc); agalloc = nullptr; }
+    if (abuf) { ggml_backend_buffer_free(abuf); abuf = nullptr; }
+    if (actx) { ggml_free(actx); actx = nullptr; }
+    if (dgalloc) { ggml_gallocr_free(dgalloc); dgalloc = nullptr; }   // lev20 graph D
+    if (dctxg) { ggml_free(dctxg); dctxg = nullptr; }
+    if (dctx) { ggml_free(dctx); dctx = nullptr; }
+    if (t0alloc) ggml_gallocr_free(t0alloc);
+    if (t0ibuf) ggml_backend_buffer_free(t0ibuf);
+    if (t0ctx) ggml_free(t0ctx);
+    if (t0ictx) ggml_free(t0ictx);
+    if (t1alloc) ggml_gallocr_free(t1alloc);
+    if (t1ibuf) ggml_backend_buffer_free(t1ibuf);
+    if (t1ctx) ggml_free(t1ctx);
+    if (t1ictx) ggml_free(t1ictx);
+    if (mmalloc) ggml_gallocr_free(mmalloc);
+    if (mmibuf) ggml_backend_buffer_free(mmibuf);
+    if (mmctx) ggml_free(mmctx);
+    if (mmictx) ggml_free(mmictx);
+}
+
+bool VGGTRuntime::Pi4Impl::finalize_f16_weights() {
+    weights_final = true;
+    if (f16_staged.empty() || !wbuf) return true;
+    const auto t0 = std::chrono::steady_clock::now();
+    ggml_backend_buffer_t old = wbuf;
+    // (1) shadow every weight over its OLD bytes. The staged set is
+    //     shadowed as F32 over its pre-retype location (cast source).
+    //     Weights are plain contiguous ggml_new_tensor products, so a fresh
+    //     tensor with the same ne/type reproduces the old byte layout.
+    //     The shadow keeps the weight's OWN buffer instead of wbuf: a backend
+    //     may cap one buffer's size (Vulkan: 1 GiB), making wbuf a ggml
+    //     multi-buffer whose outer context is not a backend buffer context.
+    ggml_context* sctx = ggml_init(
+        {ggml_tensor_overhead() * wt.size() + (1u << 10), nullptr, true});
+    if (!sctx) return false;
+    std::vector<std::pair<ggml_tensor*, ggml_tensor*>> plan;  // (shadow, dst)
+    plan.reserve(wt.size());
+    for (const auto& [name, t] : wt) {
+        const bool staged = f16_staged.count(t) != 0;
+        ggml_tensor* s = ggml_new_tensor(
+            sctx, staged ? GGML_TYPE_F32 : t->type, 4, t->ne);
+        s->buffer = t->buffer;
+        s->data = t->data;
+        plan.emplace_back(s, t);
+    }
+    // (2) drop the old buffer, allocate wbuf again honoring final types
+    //     (ggml_backend_alloc_ctx_tensors only touches data==NULL tensors
+    //     and ggml_backend_tensor_alloc asserts on a pre-set buffer)
+    for (const auto& [name, t] : wt) {
+        t->buffer = nullptr;
+        t->data = nullptr;
+    }
+    wbuf = ggml_backend_alloc_ctx_tensors(wctx, be.handle);
+    if (!wbuf) {
+        for (const auto& [s, t] : plan) {
+            t->buffer = s->buffer;
+            t->data = s->data;
+        }
+        wbuf = old;
+        ggml_free(sctx);
+        return false;
+    }
+    // (3) ONE graph of cpy / scale+cpy nodes reads the shadows — the same
+    //     ops the removed in-graph casts ran, so the F16 bytes are the same
+    ggml_context* cctx = nullptr;
+    ggml_gallocr_t cg = nullptr;
+    std::vector<std::pair<ggml_tensor*, ggml_tensor*>> casts;
+    size_t bytes16 = 0;
+    const size_t kN = f16_staged.size() * 2 + 8;
+    cctx = ggml_init({ggml_tensor_overhead() * kN +
+                          ggml_graph_overhead_custom(kN, false),
+                      nullptr, true});
+    bool ok = cctx != nullptr;
+    if (ok) {
+        for (const auto& [s, t] : plan) {
+            if (!f16_staged.count(t)) continue;
+            ggml_tensor* x = f16_hw.count(t)
+                                 ? ggml_scale(cctx, s, 1.0f / kF16ActScale)
+                                 : s;
+            ggml_tensor* c = ggml_cast(cctx, x, GGML_TYPE_F16);
+            ggml_set_output(c);
+            casts.emplace_back(c, t);
+            bytes16 += ggml_nbytes(c);
+        }
+        ggml_cgraph* graph = ggml_new_graph_custom(cctx, (size_t)kN, false);
+        for (const auto& [c, t] : casts) ggml_build_forward_expand(graph, c);
+        cg = ggml_gallocr_new(ggml_backend_get_default_buffer_type(be.handle));
+        ok = ggml_gallocr_alloc_graph(cg, graph);
+        for (int i = 0; ok && i < ggml_graph_n_nodes(graph); i++) {
+            ggml_tensor* n = ggml_graph_node(graph, i);
+            ok = n->buffer != nullptr &&
+                 (n->src[0] == nullptr || n->src[0]->buffer != nullptr);
+            if (!ok) {
+                log_error("pi4: cast graph node %d (%s) has an unallocated "
+                          "buffer", i, ggml_op_desc(n));
+            }
+        }
+        if (ok) {
+            ggml_backend_graph_compute(be.handle, graph);
+            ggml_backend_synchronize(be.handle);
+        }
+    }
+    if (!ok) {
+        log_error("pi4: F16 weight staging cast graph failed");
+    } else {
+        // (4) move every other weight into its new slot (device copy on
+        //     CUDA; a backend without buffer copy_tensor would host round
+        //     trip), then (5) rebind the weight views
+        for (const auto& [s, t] : plan) {
+            if (!f16_staged.count(t)) ggml_backend_tensor_copy(s, t);
+        }
+        for (const auto& [c, t] : casts) ggml_backend_tensor_copy(c, t);
+        if (getenv("MAPGGML_F16W_VERIFY")) {
+            // diagnostic: read every weight back. non-staged ones must equal
+            // their old bytes (tests the move); staged ones must equal the
+            // host f32->f16 of their old bytes (tests the cast graph)
+            size_t bad_move = 0, bad_cast = 0, n_cast = 0;
+            for (const auto& [s, t] : plan) {
+                const size_t nb = ggml_nbytes(t);
+                std::vector<uint8_t> got(nb);
+                ggml_backend_tensor_get(t, got.data(), 0, nb);
+                if (!f16_staged.count(t)) {
+                    std::vector<uint8_t> ref(nb);
+                    ggml_backend_tensor_get(s, ref.data(), 0, nb);
+                    if (memcmp(ref.data(), got.data(), nb)) bad_move++;
+                } else {
+                    const size_t n = ggml_nelements(t);
+                    std::vector<float> ref(n);
+                    ggml_backend_tensor_get(s, ref.data(), 0, n * sizeof(float));
+                    if (f16_hw.count(t)) for (auto& v : ref) v /= kF16ActScale;
+                    const auto* h = reinterpret_cast<const ggml_fp16_t*>(got.data());
+                    for (size_t i = 0; i < n; i++) {
+                        n_cast++;
+                        if (ggml_fp16_to_fp32(h[i]) != ref[i]) bad_cast++;
+                    }
+                }
+            }
+            log_info("pi4: F16W verify: bad_move=%zu bad_cast=%zu/%zu",
+                     bad_move, bad_cast, n_cast);
+            if (getenv("MAPGGML_F16W_VERIFY")[0] == '2') {
+                for (const auto& [s, t] : plan) {
+                    const size_t nb = ggml_nbytes(t);
+                    f16w_off[t] = f16w_snap.size();
+                    f16w_snap.resize(f16w_snap.size() + nb);
+                    ggml_backend_tensor_get(t, f16w_snap.data() + f16w_off[t], 0, nb);
+                }
+            }
+        }
+        // (5) every graph node VIEWING a weight (residual_scales /
+        //     register_tokens views, ...) captured the old wbuf address at
+        //     ggml_gallocr_alloc_graph time, and gallocr only re-inits a view
+        //     whose buffer is NULL — rebind them to the new addresses
+        for (ggml_cgraph* g : {graph, graph_a, graph_b, graph_d, graph_t0,
+                               graph_t1, graph_mm}) {
+            if (!g) continue;
+            for (int i = 0; i < ggml_graph_n_nodes(g); i++) {
+                ggml_tensor* n = ggml_graph_node(g, i);
+                if (n->view_src && n->buffer) {
+                    n->buffer = nullptr;
+                    ggml_backend_view_init(n);
+                }
+            }
+        }
+        log_info("pi4: %zu island weights staged F16 (%.0f MB) in %.0f ms",
+                 casts.size(), bytes16 / 1e6,
+                 std::chrono::duration<double, std::milli>(
+                     std::chrono::steady_clock::now() - t0).count());
+    }
+    if (cg) ggml_gallocr_free(cg);
+    if (cctx) ggml_free(cctx);
+    ggml_free(sctx);
+    ggml_backend_buffer_free(old);
+    return ok;
+}
+
+bool VGGTRuntime::Pi4Impl::init(const GGUFModel& model, Backend be_, int s,
+                                int h, int w, const RuntimeOptions& opts_) {
+    m = &model;
+    be = be_;
+    S = s;
+    H = h;
+    W = w;
+    opts = opts_;
+    C = m->meta.embed_dim;
+    nh = m->meta.num_heads;
+    dh = C / nh;
+    Hp = H / m->meta.patch_size;
+    Wp = W / m->meta.patch_size;
+    P = Hp * Wp;
+    Nd = kPrefixDec + P;
+    N0 = H * W;
+    for (int l = 0; l < 5; l++) {
+        Hl[l] = H >> l;
+        Wl[l] = W >> l;
+        // REACHABLE dims compound: child coord = parent coord >> 1, so an odd
+        // parent dim leaves child coords one past the Hl grid (518 -> 259 ->
+        // 130 -> 65 -> 33 vs Hl 259 -> 129 -> 64 -> 32). The direct-address
+        // table is indexed by reachable dims (lev14 S3 fix: a Wl pitch aliased
+        // those cells into the next row on odd grids). == Hl/Wl for 512.
+        Rh[l] = l == 0 ? H : (Rh[l - 1] + 1) / 2;
+        Rw[l] = l == 0 ? W : (Rw[l - 1] + 1) / 2;
+    }
+    log_info("pi4: S=%d %dx%d patches %dx%d dec_tokens=%d (refiner slots "
+             "are data-dependent, rebuilt per iteration)",
+             S, W, H, Wp, Hp, Nd);
+    // host scratch for the sparse refiner (level-0 rows + level-0 slot
+    // coordinates; pooled levels grow per iteration)
+    slot_r[0].resize(N0);
+    slot_c[0].resize(N0);
+    slot_z[0].resize(N0);
+    pool_cnt.resize(N0);
+    bins_scratch.resize(N0);
+
+    const auto t0 = std::chrono::steady_clock::now();
+    if (!stage_weights()) return false;
+
+    // ---- host rope tables ----
+    // encoder periodic rotary (checkpoint periods buffer, f32)
+    const HostTensor* periods_ht = m->tensor("enc.periods");
+    if (!periods_ht) {
+        log_error("pi4: enc.periods buffer missing from GGUF");
+        return false;
+    }
+    std::vector<float> periods(16);
+    {
+        // buffer stored f32 (converter keeps buffers F32)
+        memcpy(periods.data(), periods_ht->data.data(), 16 * sizeof(float));
+    }
+    std::vector<float> enc_rows_cos, enc_rows_sin;
+    build_rope_rows_pi4_encoder(Hp, Wp, periods.data(), enc_rows_cos, enc_rows_sin);
+    const int Nenc = kPrefixEnc + P;
+    spread_heads(dh, nh, Nenc, S, enc_rows_cos, host_cos_enc);
+    spread_heads(dh, nh, Nenc, S, enc_rows_sin, host_sin_enc);
+    // decoder grid rope (y/x halves)
+    std::vector<float> fy, fxs, fy_s, fx_s;
+    build_grid_rope_half(Hp, Wp, kPrefixDec, 0, fy, fy_s);
+    build_grid_rope_half(Hp, Wp, kPrefixDec, 1, fxs, fx_s);
+    spread_heads(32, nh, Nd, S, fy, host_cos_fy);
+    spread_heads(32, nh, Nd, S, fy_s, host_sin_fy);
+    spread_heads(32, nh, Nd, S, fxs, host_cos_fx);
+    spread_heads(32, nh, Nd, S, fx_s, host_sin_fx);
+    // camera head grid rope (12 heads, same positions)
+    spread_heads(32, 12, Nd, S, fy, host_cos_my);
+    spread_heads(32, 12, Nd, S, fy_s, host_sin_my);
+    spread_heads(32, 12, Nd, S, fxs, host_cos_mx);
+    spread_heads(32, 12, Nd, S, fx_s, host_sin_mx);
+    // metric head: k/v over ALL patch tokens (B=1 frame-major flatten),
+    // q roped at the frame-0 patch-0 position (row 1, col 1)
+    std::vector<float> sy, sy_s, sx, sx_s;
+    build_grid_rope_half(Hp, Wp, kPrefixDec, 0, sy, sy_s);   // reused: +1 base rows
+    build_grid_rope_half(Hp, Wp, kPrefixDec, 1, sx, sx_s);
+    // k rows: flatten (s, p) — row t = s*P + p keeps the (row+1, col+1) coords
+    {
+        std::vector<float> ky((size_t)S * P * 32), ky_s((size_t)S * P * 32);
+        std::vector<float> kx((size_t)S * P * 32), kx_s((size_t)S * P * 32);
+        for (int s2 = 0; s2 < S; s2++)
+            for (int p2 = 0; p2 < P; p2++) {
+                const int t = kPrefixDec + p2;   // patch row in the (5+P) table
+                memcpy(&ky[((size_t)s2 * P + p2) * 32], &sy[(size_t)t * 32], 32 * sizeof(float));
+                memcpy(&ky_s[((size_t)s2 * P + p2) * 32], &sy_s[(size_t)t * 32], 32 * sizeof(float));
+                memcpy(&kx[((size_t)s2 * P + p2) * 32], &sx[(size_t)t * 32], 32 * sizeof(float));
+                memcpy(&kx_s[((size_t)s2 * P + p2) * 32], &sx_s[(size_t)t * 32], 32 * sizeof(float));
+            }
+        spread_heads(32, 12, S * P, 1, ky, host_cos_sy);
+        spread_heads(32, 12, S * P, 1, ky_s, host_sin_sy);
+        spread_heads(32, 12, S * P, 1, kx, host_cos_sx);
+        spread_heads(32, 12, S * P, 1, kx_s, host_sin_sx);
+    }
+    // q row = frame-0 patch-0 position (row 1, col 1)
+    {
+        std::vector<float> qy(32), qy_s(32), qx(32), qx_s(32);
+        for (int j = 0; j < 16; j++) {
+            const double a = std::pow(100.0, -(double)j / 16.0);  // coord 1
+            qy[j] = qy[j + 16] = (float)std::cos(a);
+            qy_s[j] = qy_s[j + 16] = (float)std::sin(a);
+            qx[j] = qx[j + 16] = (float)std::cos(a);
+            qx_s[j] = qx_s[j + 16] = (float)std::sin(a);
+        }
+        spread_heads(32, 12, 1, 1, qy, host_cos_qy);
+        spread_heads(32, 12, 1, 1, qy_s, host_sin_qy);
+        spread_heads(32, 12, 1, 1, qx, host_cos_qx);
+        spread_heads(32, 12, 1, 1, qx_s, host_sin_qx);
+    }
+    // pyramid coordinate tables (aspect-ratio spans, channels fastest:
+    // torch (2, Hl, Wl) -> ne {Wl, Hl, 2})
+    {
+        const double ar = (double)Wp / (double)Hp;
+        const double den = std::sqrt(ar * ar + 1.0);
+        const double span_h = ar / den, span_v = 1.0 / den;
+        for (int l = 0; l < 5; l++) {
+            const int wl = Wp << l, hl = Hp << l;
+            host_uv[l].assign((size_t)wl * hl * 2, 0.0f);
+            for (int yy = 0; yy < hl; yy++)
+                for (int xx = 0; xx < wl; xx++) {
+                    // torch linspace(-span*(N-1)/N, +span*(N-1)/N, N)
+                    const double ux = -span_h * (wl - 1) / wl +
+                        2.0 * span_h * (wl - 1) / wl * ((double)xx / (double)(wl - 1));
+                    const double uy = -span_v * (hl - 1) / hl +
+                        2.0 * span_v * (hl - 1) / hl * ((double)yy / (double)(hl - 1));
+                    // ggml ne {wl, hl, 2}: addr = x + wl*y + wl*hl*ch
+                    // (channel SLOWEST — torch (2, Hl, Wl) C-order)
+                    host_uv[l][(size_t)xx + (size_t)wl * yy] = (float)ux;
+                    host_uv[l][(size_t)xx + (size_t)wl * yy + (size_t)wl * hl] = (float)uy;
+                }
+        }
+    }
+
+    if (!build_main()) return false;
+    const auto t1 = std::chrono::steady_clock::now();
+    if (!build_graph_a()) return false;
+    const auto t2 = std::chrono::steady_clock::now();
+    if (dg_on && !epi() && !build_graph_d()) return false;   // lev20 epilogue graph
+    // (lev21: with the epilogue in graph B's tail there is no graph D)
+    // graph B is NOT built here: its tensor widths follow the data-dependent
+    // refiner active sets (n_alive), so it is (re)built per iteration in
+    // run() whenever the active-set sizes change.
+    if (opts.tracking) {
+        // tracking grids are FIXED by the input resolution: static T0/T1
+        // graphs are built once here and reused across the 5 RAFT iters.
+        h2 = H / 2; w2 = W / 2; Npix = h2 * w2; Ntot = S * Npix;
+        Pt = (h2 / 4) * (w2 / 4);
+        build_trk_static_tables();
+        if (!build_graph_t0()) return false;
+        if (!build_graph_t1()) return false;
+        build_mm_static_tables();
+        if (!build_graph_mm()) return false;
+    }
+    // every w16()/w16s() call of every graph has happened: freeze the
+    // weight types and upload (a later call — graph B rebuilds — falls back
+    // to the in-graph cast, so nothing is ever left without data)
+    if (!finalize_f16_weights()) return false;
+    build_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
+    build_ms_a = std::chrono::duration<double, std::milli>(t2 - t1).count();
+    build_ms_b = 0.0;
+    return true;
+}
+
+bool VGGTRuntime::Pi4Impl::build_main() {
+    // w16cache cast nodes live in gctx, which is recreated below — drop
+    // stale entries from the previous build (weight keys stay valid).
+    w16cache.clear();
+    w16scache.clear();
+    // static inputs get their OWN backend buffer (gallocr would recycle them)
+    ictx = ggml_init({ggml_tensor_overhead() * 64, nullptr, true});
+    if (!ictx) return false;
+    in_images = ggml_new_tensor_4d(ictx, GGML_TYPE_F32, W, H, 3, S);
+    ggml_set_input(in_images);
+    in_mean = ggml_new_tensor_4d(ictx, GGML_TYPE_F32, 1, 1, 3, 1);
+    in_std = ggml_new_tensor_4d(ictx, GGML_TYPE_F32, 1, 1, 3, 1);
+    const int Nenc = kPrefixEnc + P;
+    in_cos_enc = ggml_new_tensor_4d(ictx, GGML_TYPE_F32, dh, nh, Nenc, S);
+    in_sin_enc = ggml_new_tensor_4d(ictx, GGML_TYPE_F32, dh, nh, Nenc, S);
+    ggml_set_input(in_cos_enc);
+    ggml_set_input(in_sin_enc);
+    in_cos_fy = ggml_new_tensor_4d(ictx, GGML_TYPE_F32, 32, nh, Nd, S);
+    in_sin_fy = ggml_new_tensor_4d(ictx, GGML_TYPE_F32, 32, nh, Nd, S);
+    in_cos_fx = ggml_new_tensor_4d(ictx, GGML_TYPE_F32, 32, nh, Nd, S);
+    in_sin_fx = ggml_new_tensor_4d(ictx, GGML_TYPE_F32, 32, nh, Nd, S);
+    ggml_set_input(in_cos_fy); ggml_set_input(in_sin_fy);
+    ggml_set_input(in_cos_fx); ggml_set_input(in_sin_fx);
+    in_cos_my = ggml_new_tensor_4d(ictx, GGML_TYPE_F32, 32, 12, Nd, S);
+    in_sin_my = ggml_new_tensor_4d(ictx, GGML_TYPE_F32, 32, 12, Nd, S);
+    in_cos_mx = ggml_new_tensor_4d(ictx, GGML_TYPE_F32, 32, 12, Nd, S);
+    in_sin_mx = ggml_new_tensor_4d(ictx, GGML_TYPE_F32, 32, 12, Nd, S);
+    ggml_set_input(in_cos_my); ggml_set_input(in_sin_my);
+    ggml_set_input(in_cos_mx); ggml_set_input(in_sin_mx);
+    in_cos_sy = ggml_new_tensor_4d(ictx, GGML_TYPE_F32, 32, 12, S * P, 1);
+    in_sin_sy = ggml_new_tensor_4d(ictx, GGML_TYPE_F32, 32, 12, S * P, 1);
+    in_cos_sx = ggml_new_tensor_4d(ictx, GGML_TYPE_F32, 32, 12, S * P, 1);
+    in_sin_sx = ggml_new_tensor_4d(ictx, GGML_TYPE_F32, 32, 12, S * P, 1);
+    ggml_set_input(in_cos_sy); ggml_set_input(in_sin_sy);
+    ggml_set_input(in_cos_sx); ggml_set_input(in_sin_sx);
+    in_cos_qy = ggml_new_tensor_4d(ictx, GGML_TYPE_F32, 32, 12, 1, 1);
+    in_sin_qy = ggml_new_tensor_4d(ictx, GGML_TYPE_F32, 32, 12, 1, 1);
+    in_cos_qx = ggml_new_tensor_4d(ictx, GGML_TYPE_F32, 32, 12, 1, 1);
+    in_sin_qx = ggml_new_tensor_4d(ictx, GGML_TYPE_F32, 32, 12, 1, 1);
+    ggml_set_input(in_cos_qy); ggml_set_input(in_sin_qy);
+    ggml_set_input(in_cos_qx); ggml_set_input(in_sin_qx);
+    in_one4 = ggml_new_tensor_4d(ictx, GGML_TYPE_F32, 1, 1, 1, 1);
+    ggml_set_input(in_one4);
+
+    const size_t kNodes = 40000;
+    ggml_init_params gp{ggml_tensor_overhead() * kNodes +
+                            ggml_graph_overhead_custom(kNodes, false),
+                        nullptr, true};
+    gctx = ggml_init(gp);
+    if (!gctx) return false;
+
+    // ---- encoder ----
+    ggml_tensor* img = ggml_div(gctx, ggml_sub(gctx, in_images, in_mean), in_std);
+    ggml_tensor* x = conv_2d_f32(gctx, w("enc.patch_embed.weight"), img,
+                                 m->meta.patch_size, m->meta.patch_size, 0, 0);
+    x = ggml_add(gctx, x, bias4(gctx, w("enc.patch_embed.bias"), C));
+    x = ggml_cont(gctx, ggml_permute(gctx, x, 1, 2, 0, 3));   // {C, Wp, Hp, S}
+    x = ggml_reshape_3d(gctx, x, C, P, S);                    // {C, P, S}
+    // --f16-act island entry: patch_embed stays F32 (the input IS the
+    // image); the token highway runs F16 at 1/kF16ActScale (outlier
+    // channels overflow raw F16 — see kF16ActScale comment).
+    // lev11 NEGATIVE (reverted): a default-on encoder island (decoupled
+    // from f16a()) saves ~5 ms stage1 but the f16 depth perturbation
+    // spreads points into more refiner voxels -> graph B rebuilds every
+    // iteration + bigger submconv = +18..78 ms stage3, NET NEGATIVE.
+    // lev12-D REVERSED that verdict (2026-11-24, §5.18): with the current
+    // MONOTONIC gb_caps (max(old, alive*1.1+1)) the churn no longer
+    // reproduces — GB_TRACE shows ONE rebuild on kart AND teaser, enc16
+    // on/off n_alive within 0.2%, stage3 flat. The lev11 churn was a
+    // property of the then-current capacity policy, not of the island.
+    // Same-load 5-round A/B: geo p50 214.9 -> 203.0 ms (−11.9, 4/5 rounds
+    // on-wins), stage1 −6 ms stable. So the island is now DEFAULT-ON on
+    // CUDA non-f32 weights (dec16/ph16 pattern); MAPGGML_NO_ENC16=1 is
+    // the same-binary A/B ctrl. The f32 WEIGHT tier keeps F32 (tightest
+    // tracks floor, same guard as dec16); CPU/Vulkan keep their paths.
+    static const bool no_enc16 = getenv("MAPGGML_NO_ENC16") != nullptr;
+    const bool enc16 = f16a() ||
+        (!no_enc16 && be.name.rfind("CUDA", 0) == 0 &&
+         m->meta.dtype != "f32");
+    if (enc16) x = ggml_cast(gctx, ggml_scale(gctx, x, 1.0f / kF16ActScale),
+                             GGML_TYPE_F16);
+    ggml_tensor* pre = ggml_repeat(gctx, w("enc.prefix_tokens"),
+                                   ggml_new_tensor_3d(gctx, GGML_TYPE_F32, C,
+                                                      kPrefixEnc, S));
+    if (enc16) pre = ggml_cast(gctx,
+        ggml_scale(gctx, pre, 1.0f / kF16ActScale), GGML_TYPE_F16);
+    x = ggml_concat(gctx, pre, x, 1);                         // {C, Nenc, S}
+    // rope tables are F32 static inputs; the island needs F16 copies
+    // (cast once per build, shared by all 18 blocks via the cache).
+    ggml_tensor* cos_enc = in_cos_enc;
+    ggml_tensor* sin_enc = in_sin_enc;
+    if (enc16) {
+        cos_enc = w16(gctx, in_cos_enc);
+        sin_enc = w16(gctx, in_sin_enc);
+    }
+    ggml_tensor* inter1 = nullptr, *inter2 = nullptr;
+    for (int i = 0; i < m->meta.depth; i++) {
+        if (enc16) {
+            x = block4_16(gctx, x, "enc.blocks." + std::to_string(i), C, nh,
+                          cos_enc, sin_enc, Nenc, S);
+        } else {
+            x = block4(gctx, x, "enc.blocks." + std::to_string(i), C, nh, false,
+                       in_cos_enc, in_sin_enc, nullptr, nullptr, nullptr, nullptr,
+                       Nenc, S, nullptr, true);
+        }
+#ifdef MAPGGML_ENABLE_DUMP
+        if (MAP_DUMP_ACTIVE() && (i == 0 || i == 11 || i == 17))
+            dump_node(x, "p4_enc_blk" + std::to_string(i));
+#endif
+        if (i == 11 || i == 17) {
+            // intermediate: final norm over ALL tokens, then patch slice
+            ggml_tensor* t = enc16
+                ? ln16(gctx, x, w("enc.norm.weight"), w("enc.norm.bias"), 1e-5f)
+                : ln(gctx, x, w("enc.norm.weight"), w("enc.norm.bias"), 1e-5f);
+            t = ggml_view_3d(gctx, t, C, P, S, t->nb[1], t->nb[2],
+                             (size_t)kPrefixEnc * C * ggml_type_size(t->type));
+            t = ggml_cont(gctx, t);
+            if (i == 11) inter1 = t; else inter2 = t;
+        }
+    }
+    ggml_tensor* enc_cat = ggml_concat(gctx, inter1, inter2, 0);  // {2048, P, S}
+    ggml_tensor* enc_out = enc16
+        ? lin16(gctx, enc_cat, w("enc.projection.weight"),
+                w("enc.projection.bias"))
+        : lin(gctx, enc_cat, w("enc.projection.weight"),
+              w("enc.projection.bias"));                   // {C, P, S}
+    // no exit rescale: the enc.norm taps already left the scaled highway
+    // domain (LN is scale-invariant), so enc_out is in the true domain.
+    if (enc16) enc_out = ggml_cast(gctx, enc_out, GGML_TYPE_F32);  // island exit
+    ggml_set_output(enc_out);
+#ifdef MAPGGML_ENABLE_DUMP
+    if (MAP_DUMP_ACTIVE()) dump_node(enc_out, "p4_enc_out");
+#endif
+
+    // ---- geometry decoder ----
+    ggml_tensor* reg = w("gdec.register_tokens");               // gguf ne {C, 5, 1}
+    ggml_tensor* reg_all = ggml_repeat(
+        gctx, ggml_view_3d(gctx, reg, C, kPrefixDec, 1, reg->nb[1], reg->nb[2], 0),
+        ggml_new_tensor_3d(gctx, GGML_TYPE_F32, C, kPrefixDec, S));
+    ggml_tensor* features = ggml_concat(gctx, reg_all, enc_out, 1);  // {C, Nd, S}
+    // torch also returns `initial` (the pre-decoder tokens) for the phase-2
+    // motion decoder; the geometry path never reads it back.
+    [[maybe_unused]] ggml_tensor* initial = features;
+    // lev8 island entry: the F32 concat stays `initial` (motion decoder /
+    // camera head read F32); the geometry loop runs on its own F16 copy.
+    // s=1 — the all-step probe measured global max 5.74 (see dec16()).
+    const bool d16 = dec16();
+    ggml_tensor *cos_fy = in_cos_fy, *sin_fy = in_sin_fy,
+                *cos_fx = in_cos_fx, *sin_fx = in_sin_fx;
+    if (d16) {
+        features = ggml_cast(gctx, features, GGML_TYPE_F16);
+        cos_fy = w16(gctx, in_cos_fy); sin_fy = w16(gctx, in_sin_fy);
+        cos_fx = w16(gctx, in_cos_fx); sin_fx = w16(gctx, in_sin_fx);
+    }
+    for (int step = 0; step < m->meta.aa_depth; step++) {
+        ggml_tensor* fg = time_gates(gctx, "gdec.frame_gates", step,
+                                     m->meta.aa_depth, in_one4);
+        if (d16) {
+            features = block4_16(gctx, features, "gdec.frame_block", C, nh,
+                                 nullptr, nullptr, Nd, S, 1e-5f, true,
+                                 cos_fy, sin_fy, cos_fx, sin_fx,
+                                 ggml_cast(gctx, fg, GGML_TYPE_F16), false);
+        } else {
+            features = block4(gctx, features, "gdec.frame_block", C, nh, true,
+                              nullptr, nullptr, in_cos_fy, in_sin_fy, in_cos_fx,
+                              in_sin_fx, Nd, S, fg, true);
+        }
+#ifdef MAPGGML_ENABLE_DUMP
+        if (MAP_DUMP_ACTIVE() && step == 0)
+            dump_node(d16 ? ggml_cast(gctx, features, GGML_TYPE_F32) : features,
+                      "p4_dec_step0_frame");
+#endif
+        ggml_tensor* xg = ggml_reshape_3d(gctx, features, C, Nd * S, 1);
+        ggml_tensor* gg = time_gates(gctx, "gdec.global_gates", step,
+                                     m->meta.aa_depth, in_one4);
+        if (d16) {
+            xg = block4_16(gctx, xg, "gdec.global_block", C, nh,
+                           nullptr, nullptr, Nd * S, 1, 1e-5f, true,
+                           nullptr, nullptr, nullptr, nullptr,
+                           ggml_cast(gctx, gg, GGML_TYPE_F16), false);
+        } else {
+            xg = block4(gctx, xg, "gdec.global_block", C, nh, true, nullptr,
+                        nullptr, nullptr, nullptr, nullptr, nullptr, Nd * S, 1,
+                        gg, true);
+        }
+        features = ggml_cont(gctx, ggml_reshape_3d(gctx, xg, C, Nd, S));
+#ifdef MAPGGML_ENABLE_DUMP
+        if (MAP_DUMP_ACTIVE() && step == 0)
+            dump_node(d16 ? ggml_cast(gctx, features, GGML_TYPE_F32) : features,
+                      "p4_dec_step0_global");
+#endif
+#ifdef MAPGGML_ENABLE_DUMP
+        if (MAP_DUMP_ACTIVE() && step == 0)
+            dump_node(d16 ? ggml_cast(gctx, features, GGML_TYPE_F32) : features,
+                      "p4_dec_step0");   // legacy name
+#endif
+    }
+    if (d16) {
+        features = block4_16(gctx, features, "gdec.readout", C, nh,
+                             nullptr, nullptr, Nd, S, 1e-5f, true,
+                             cos_fy, sin_fy, cos_fx, sin_fx, nullptr, false);
+        // island exit: the readout output is the raw residual stream (no
+        // LN tap to leave the domain) — cast back for the F32 consumers
+        // (out_geom / camera head / motion spatial_condition); s=1, no
+        // rescale needed.
+        features = ggml_cast(gctx, features, GGML_TYPE_F32);
+    } else {
+        features = block4(gctx, features, "gdec.readout", C, nh, true, nullptr,
+                          nullptr, in_cos_fy, in_sin_fy, in_cos_fx, in_sin_fx,
+                          Nd, S, nullptr, true);
+    }
+#ifdef MAPGGML_ENABLE_DUMP
+    if (MAP_DUMP_ACTIVE()) dump_node(features, "p4_readout_out");
+#endif
+    // ---- motion decoder (tracking only; official MotionDecoder) ----
+    // Starts from the geometry decoder's INITIAL tokens (register+encoder
+    // concat, `initial` above), runs motion_steps frame/global steps where
+    // each block is conditioned on the geometry READOUT features via
+    // SpatialCondition, then a rope readout. The geometry path is untouched
+    // when opts.tracking is off (existing gates stay bit-identical).
+    if (opts.tracking) {
+        ggml_tensor* mf = initial;
+        for (int step = 0; step < m->meta.motion_steps; step++) {
+            ggml_tensor* fmod[4];
+            spatial_condition(gctx, features, "mdec.frame_condition",
+                              step, fmod);
+            ggml_tensor* fg = time_gates(gctx, "mdec.frame_gates", step,
+                                         m->meta.motion_steps, in_one4);
+            mf = block4(gctx, mf, "mdec.frame_block", C, nh, true,
+                        nullptr, nullptr, in_cos_fy, in_sin_fy, in_cos_fx,
+                        in_sin_fx, Nd, S, fg, true, fmod);
+#ifdef MAPGGML_ENABLE_DUMP
+            if (MAP_DUMP_ACTIVE() && step == 0)
+                dump_node(mf, "p4_mdec_step0_frame");
+#endif
+            ggml_tensor* xg = ggml_reshape_3d(gctx, mf, C, Nd * S, 1);
+            ggml_tensor* ggeom = ggml_reshape_3d(gctx, features, C, Nd * S, 1);
+            ggml_tensor* gmod[4];
+            spatial_condition(gctx, ggeom, "mdec.global_condition",
+                              step, gmod);
+            ggml_tensor* gg = time_gates(gctx, "mdec.global_gates", step,
+                                         m->meta.motion_steps, in_one4);
+            xg = block4(gctx, xg, "mdec.global_block", C, nh, true, nullptr,
+                        nullptr, nullptr, nullptr, nullptr, nullptr,
+                        Nd * S, 1, gg, true, gmod);
+            mf = ggml_cont(gctx, ggml_reshape_3d(gctx, xg, C, Nd, S));
+#ifdef MAPGGML_ENABLE_DUMP
+            if (MAP_DUMP_ACTIVE() && step == 0)
+                dump_node(mf, "p4_mdec_step0_global");
+#endif
+        }
+        mf = block4(gctx, mf, "mdec.readout", C, nh, true, nullptr, nullptr,
+                    in_cos_fy, in_sin_fy, in_cos_fx, in_sin_fx, Nd, S,
+                    nullptr, true);
+        // official downstream takes motion[:, 5:] (drop the 5 registers)
+        ggml_tensor* mp = ggml_view_3d(gctx, mf, C, P, S, mf->nb[1],
+                                       mf->nb[2],
+                                       (size_t)kPrefixDec * C * sizeof(float));
+        out_motion = ggml_cont(gctx, mp);                    // {C, P, S}
+        ggml_set_output(out_motion);
+#ifdef MAPGGML_ENABLE_DUMP
+        if (MAP_DUMP_ACTIVE()) dump_node(out_motion, "p4_motion_out");
+#endif
+    }
+    ggml_tensor* geom = ggml_view_3d(gctx, features, C, P, S, features->nb[1],
+                                     features->nb[2],
+                                     (size_t)kPrefixDec * C * sizeof(float));
+    out_geom = ggml_cont(gctx, geom);                          // {C, P, S}
+    ggml_set_output(out_geom);
+
+    // ---- camera head (B = S frame-decomposed) ----
+    ggml_tensor* f = lin(gctx, features, w("mhead.projects.weight"),
+                         w("mhead.projects.bias"));            // {768, Nd, S}
+    for (int b = 0; b < m->meta.head_depth; b++) {
+        f = block4(gctx, f, "mhead.blocks." + std::to_string(b), 768, 12,
+                   false, nullptr, nullptr, in_cos_my, in_sin_my, in_cos_mx,
+                   in_sin_mx, Nd, S, nullptr, false);
+    }
+    f = lin(gctx, f, w("mhead.linear_out.weight"),
+            w("mhead.linear_out.bias"));                       // {512, Nd, S}
+    f = ggml_cont(gctx, ggml_view_3d(gctx, f, 512, P, S, f->nb[1], f->nb[2],
+                                     (size_t)kPrefixDec * 512 * sizeof(float)));
+    for (int b = 0; b < 2; b++) {
+        const std::string p = "mhead.res_conv." + std::to_string(b) + ".res_conv";
+        ggml_tensor* r = ggml_relu(gctx, lin(gctx, f, w((p + "1.weight").c_str()),
+                                             w((p + "1.bias").c_str())));
+        r = ggml_relu(gctx, lin(gctx, r, w((p + "2.weight").c_str()),
+                                w((p + "2.bias").c_str())));
+        r = ggml_relu(gctx, lin(gctx, r, w((p + "3.weight").c_str()),
+                                w((p + "3.bias").c_str())));
+        f = ggml_add(gctx, f, r);
+    }
+    // token mean over the (Wp, Hp) grid
+    f = ggml_reshape_4d(gctx, f, 512, Wp, Hp, S);
+    f = ggml_cont(gctx, ggml_permute(gctx, f, 2, 0, 1, 3));    // {Wp, Hp, 512, S}
+    f = ggml_pool_2d(gctx, f, GGML_OP_POOL_AVG, Wp, Hp, Wp, Hp, 0.0f, 0.0f);
+    f = ggml_reshape_3d(gctx, f, 512, 1, S);
+    f = ggml_relu(gctx, lin(gctx, f, w("mhead.more_mlps.0.weight"),
+                            w("mhead.more_mlps.0.bias")));
+    f = ggml_relu(gctx, lin(gctx, f, w("mhead.more_mlps.2.weight"),
+                            w("mhead.more_mlps.2.bias")));
+    out_pose_raw4 = lin(gctx, f, w("mhead.pose.weight"),
+                        w("mhead.pose.bias"));                 // {12, 1, S}
+    ggml_set_output(out_pose_raw4);
+
+    // ---- metric head (scale token cross-attends ALL patch tokens) ----
+    ggml_tensor* ctx_all = ggml_reshape_3d(gctx, out_geom, C, P * S, 1);
+    ggml_tensor* context = lin(gctx, ctx_all, w("shead.projects_y.weight"),
+                               w("shead.projects_y.bias"));    // {768, S*P, 1}
+    ggml_tensor* tok = w("shead.token");                       // gguf ne {C, 1, 1}
+    ggml_tensor* q = lin(gctx, tok, w("shead.projects_x.weight"),
+                         w("shead.projects_x.bias"));          // {768, 1, 1}
+    for (int b = 0; b < 2; b++) {
+        const std::string p = "shead.blocks." + std::to_string(b);
+        ggml_tensor* qn = ln(gctx, q, w((p + ".norm2.weight").c_str()),
+                             w((p + ".norm2.bias").c_str()), 1e-6f);
+        ggml_tensor* cn = ln(gctx, context, w((p + ".norm_y.weight").c_str()),
+                             w((p + ".norm_y.bias").c_str()), 1e-6f);
+        ggml_tensor* qq = lin(gctx, qn, w((p + ".cross_attn.q_proj.weight").c_str()),
+                              w((p + ".cross_attn.q_proj.bias").c_str()));
+        ggml_tensor* kk = lin(gctx, cn, w((p + ".cross_attn.k_proj.weight").c_str()),
+                              w((p + ".cross_attn.k_proj.bias").c_str()));
+        ggml_tensor* vv = lin(gctx, cn, w((p + ".cross_attn.v_proj.weight").c_str()),
+                              w((p + ".cross_attn.v_proj.bias").c_str()));
+        qq = ggml_reshape_4d(gctx, qq, 64, 12, 1, 1);
+        kk = ggml_reshape_4d(gctx, kk, 64, 12, S * P, 1);
+        vv = ggml_reshape_4d(gctx, vv, 64, 12, S * P, 1);
+        qq = rope_grid(gctx, qq, in_cos_qy, in_sin_qy, in_cos_qx, in_sin_qx);
+        kk = rope_grid(gctx, kk, in_cos_sy, in_sin_sy, in_cos_sx, in_sin_sx);
+        qq = ggml_cont(gctx, ggml_permute(gctx, qq, 0, 2, 1, 3));
+        kk = ggml_cont(gctx, ggml_permute(gctx, kk, 0, 2, 1, 3));
+        vv = ggml_cont(gctx, ggml_permute(gctx, vv, 0, 2, 1, 3));
+        ggml_tensor* att = attention_out(gctx, qq, kk, vv, 1.0f / 8.0f,
+                                         f32_attn());
+        att = ggml_reshape_3d(gctx, att, 768, 1, 1);
+        att = lin(gctx, att, w((p + ".cross_attn.proj.weight").c_str()),
+                  w((p + ".cross_attn.proj.bias").c_str()));
+        q = ggml_add(gctx, q, att);
+        ggml_tensor* m = ln(gctx, q, w((p + ".norm3.weight").c_str()),
+                            w((p + ".norm3.bias").c_str()), 1e-6f);
+        m = lin(gctx, m, w((p + ".mlp.fc1.weight").c_str()),
+                w((p + ".mlp.fc1.bias").c_str()));
+        m = ggml_gelu_erf(gctx, m);
+        m = lin(gctx, m, w((p + ".mlp.fc2.weight").c_str()),
+                w((p + ".mlp.fc2.bias").c_str()));
+        q = ggml_add(gctx, q, m);
+    }
+    ggml_tensor* sraw = lin(gctx, q, w("shead.output.weight"),
+                            w("shead.output.bias"));           // {1, 1, 1}
+#ifdef MAPGGML_ENABLE_DUMP
+    if (MAP_DUMP_ACTIVE()) dump_node(sraw, "p4_scale_logit");
+#endif
+    out_scale = ggml_exp(gctx, sraw);
+    ggml_set_output(out_scale);
+
+    graph = ggml_new_graph_custom(gctx, kNodes, false);
+    ggml_build_forward_expand(graph, out_geom);
+    ggml_build_forward_expand(graph, out_pose_raw4);
+    ggml_build_forward_expand(graph, out_scale);
+    if (out_motion) ggml_build_forward_expand(graph, out_motion);
+#ifdef MAPGGML_ENABLE_DUMP
+    for (size_t i = 0; i < dbg_nodes.size(); i++)
+        ggml_build_forward_expand(graph, dbg_nodes[i]);
+#endif
+    galloc = ggml_gallocr_new(ggml_backend_get_default_buffer_type(be.handle));
+    ibuf = ggml_backend_alloc_ctx_tensors(ictx, be.handle);
+    if (!ibuf) return false;
+    if (!ggml_gallocr_alloc_graph(galloc, graph)) {
+        log_error("pi4: main graph allocation failed");
+        return false;
+    }
+    // same graph-shape debugging switch as the base Impl (pi4 owns its own
+    // build_main, so the base-class dump never saw this graph)
+    if (!opts.dot_path.empty())
+        ggml_graph_dump_dot(graph, nullptr, opts.dot_path.c_str());
+    ggml_backend_tensor_set(in_mean, m->meta.img_mean, 0, 3 * sizeof(float));
+    ggml_backend_tensor_set(in_std, m->meta.img_std, 0, 3 * sizeof(float));
+    float one = 1.0f;
+    ggml_backend_tensor_set(in_one4, &one, 0, sizeof(float));
+    ggml_backend_tensor_set(in_cos_enc, host_cos_enc.data(), 0,
+                            host_cos_enc.size() * sizeof(float));
+    ggml_backend_tensor_set(in_sin_enc, host_sin_enc.data(), 0,
+                            host_sin_enc.size() * sizeof(float));
+    ggml_backend_tensor_set(in_cos_fy, host_cos_fy.data(), 0,
+                            host_cos_fy.size() * sizeof(float));
+    ggml_backend_tensor_set(in_sin_fy, host_sin_fy.data(), 0,
+                            host_sin_fy.size() * sizeof(float));
+    ggml_backend_tensor_set(in_cos_fx, host_cos_fx.data(), 0,
+                            host_cos_fx.size() * sizeof(float));
+    ggml_backend_tensor_set(in_sin_fx, host_sin_fx.data(), 0,
+                            host_sin_fx.size() * sizeof(float));
+    ggml_backend_tensor_set(in_cos_my, host_cos_my.data(), 0,
+                            host_cos_my.size() * sizeof(float));
+    ggml_backend_tensor_set(in_sin_my, host_sin_my.data(), 0,
+                            host_sin_my.size() * sizeof(float));
+    ggml_backend_tensor_set(in_cos_mx, host_cos_mx.data(), 0,
+                            host_cos_mx.size() * sizeof(float));
+    ggml_backend_tensor_set(in_sin_mx, host_sin_mx.data(), 0,
+                            host_sin_mx.size() * sizeof(float));
+    ggml_backend_tensor_set(in_cos_sy, host_cos_sy.data(), 0,
+                            host_cos_sy.size() * sizeof(float));
+    ggml_backend_tensor_set(in_sin_sy, host_sin_sy.data(), 0,
+                            host_sin_sy.size() * sizeof(float));
+    ggml_backend_tensor_set(in_cos_sx, host_cos_sx.data(), 0,
+                            host_cos_sx.size() * sizeof(float));
+    ggml_backend_tensor_set(in_sin_sx, host_sin_sx.data(), 0,
+                            host_sin_sx.size() * sizeof(float));
+    ggml_backend_tensor_set(in_cos_qy, host_cos_qy.data(), 0,
+                            host_cos_qy.size() * sizeof(float));
+    ggml_backend_tensor_set(in_sin_qy, host_sin_qy.data(), 0,
+                            host_sin_qy.size() * sizeof(float));
+    ggml_backend_tensor_set(in_cos_qx, host_cos_qx.data(), 0,
+                            host_cos_qx.size() * sizeof(float));
+    ggml_backend_tensor_set(in_sin_qx, host_sin_qx.data(), 0,
+                            host_sin_qx.size() * sizeof(float));
+    log_info("pi4: main graph built (%d nodes)", ggml_graph_n_nodes(graph));
+    return true;
+}
+
+// -----------------------------------------------------------------
+// Graph A (per frame): point head conv pyramid + confidence head + refiner
+// condition. Inputs: the frame's decoder patch tokens; static: the five
+// coordinate-channel tables.
+bool VGGTRuntime::Pi4Impl::build_graph_a() {
+    actx = ggml_init({ggml_tensor_overhead() * 64, nullptr, true});
+    if (!actx) return false;
+    in_eps4 = ggml_new_tensor_4d(actx, GGML_TYPE_F32, 1, 1, 1, 1);
+    ggml_set_input(in_eps4);
+    dg_on = devglue();   // lev20: decided once, fixes the graph-A/B/D shapes
+    if (dg_on) {
+        // the live log-depth: written by graph A (C0) and graph B (C1) through
+        // views, read by the refiner index kernels and graph D. A plain
+        // tensor of actx/abuf, i.e. external to every gallocr (KV-cache style)
+        g_ld = ggml_new_tensor_2d(actx, GGML_TYPE_F32, 1, N0);
+    }
+    if (zc()) {
+        // lev18a: a_geom aliases the main graph's out_geom {C, P, S} on
+        // device; the frame slice is a get_rows below.
+        a_geom = ggml_new_tensor_2d(actx, GGML_TYPE_F32, C, P * S);
+        ggml_set_input(a_geom);
+        a_idx = ggml_new_tensor_1d(actx, GGML_TYPE_I32, P);
+        ggml_set_input(a_idx);
+    } else {
+        a_tok = ggml_new_tensor_3d(actx, GGML_TYPE_F32, C, P, 1);
+        ggml_set_input(a_tok);
+    }
+    for (int l = 0; l < 5; l++) {
+        const int wl = Wp << l, hl = Hp << l;
+        a_uv[l] = ggml_new_tensor_4d(actx, GGML_TYPE_F32, wl, hl, 2, 1);
+        ggml_set_input(a_uv[l]);
+    }
+
+    const size_t kNodesA = 4096;
+    ggml_init_params gp{ggml_tensor_overhead() * kNodesA +
+                            ggml_graph_overhead_custom(kNodesA, false),
+                        nullptr, true};
+    ggml_context* gc = ggml_init(gp);
+    if (!gc) return false;
+    a_ph16 = true;   // ph16 island scope: graph A construction only
+
+    // base token grid: {C, P, 1} -> {Wp, Hp, C, 1} (p = y*Wp + x fastest)
+    // lev9 ph16: the whole graph A stream runs F16 — cast the tokens at
+    // entry (before the permute+cont, halving that copy too) and the static
+    // uv tables once (w16 cache); the three outputs cast back to F32 for
+    // the host reads below.
+    const bool p16 = ph16();
+    // lev18a: get_rows(a_geom {C, P*S}, a_idx = s*P + [0..P)) is a pure row
+    // copy, so tok_in carries the same {C, P, 1} bytes the host a_tok upload did
+    ggml_tensor* tok_in = zc() ? ggml_get_rows(gc, a_geom, a_idx) : a_tok;
+    if (p16) tok_in = ggml_cast(gc, tok_in, GGML_TYPE_F16);
+    auto uv = [&](int l) {
+        return p16 ? w16(gc, a_uv[l]) : a_uv[l];
+    };
+    ggml_tensor* base = ggml_cont(gc, ggml_permute(gc, tok_in, 1, 0, 2, 3));
+    base = ggml_reshape_4d(gc, base, Wp, Hp, C, 1);
+    ggml_tensor* l0 = ggml_concat(gc, base, uv(0), 2);   // {Wp, Hp, C+2, 1}
+
+    // ConvPyramid(points). NOTE: res_blocks are ModuleList(Sequential(ConvResidual))
+    // so the keys carry the extra ".0" (res_blocks.N.0.layers.X).
+    ggml_tensor* x = conv1x1_p(gc, l0, "phead.points.input_blocks.0");
+    x = conv_residual(gc, x, "phead.points.res_blocks.0.0");
+    ggml_tensor* prefix512 = x;
+    for (int l = 1; l < 5; l++) {
+        x = resampler(gc, x, "phead.points.resamplers." + std::to_string(l - 1));
+        x = ggml_add(gc, x, conv1x1_p(gc, uv(l),
+                        "phead.points.input_blocks." + std::to_string(l)));
+        x = conv_residual(gc, x,
+                          "phead.points.res_blocks." + std::to_string(l) + ".0");
+    }
+    a_rays_ld = conv1x1_p(gc, x, "phead.points.output");   // {W, H, 3, 1}
+    if (p16) a_rays_ld = ggml_cast(gc, a_rays_ld, GGML_TYPE_F32);
+    ggml_set_output(a_rays_ld);
+
+    // ConfidenceHead: prefix(512) + pyramid[1..4] skip connections. The
+    // official loop runs index 0..3: resamplers[index] + input_blocks[index]
+    // consuming pyramid[index + 1] (i.e. a_uv[l+1] here), then
+    // res_blocks[index] — the ModuleList(Sequential(...)) wrapping adds the
+    // extra ".0" to the residual keys.
+    ggml_tensor* c = prefix512;
+    for (int l = 0; l < 4; l++) {
+        c = resampler(gc, c,
+                      "phead.confidence.resamplers." + std::to_string(l));
+        c = ggml_add(gc, c, conv1x1_p(gc, uv(l + 1),
+                        "phead.confidence.input_blocks." + std::to_string(l)));
+        c = conv_residual(gc, c,
+                          "phead.confidence.res_blocks." + std::to_string(l) + ".0");
+    }
+    a_conf = conv1x1_p(gc, c, "phead.confidence.output");  // {W, H, 1, 1}
+    if (p16) a_conf = ggml_cast(gc, a_conf, GGML_TYPE_F32);
+    ggml_set_output(a_conf);
+
+    // DepthRefiner feature_projector (conv1x1 1026->1024 GELU conv1x1 ->512)
+    ggml_tensor* cd = conv1x1_p(gc, l0, "ref.feature_projector.0");
+    cd = ggml_gelu_erf(gc, cd);
+    a_cond = conv1x1_p(gc, cd, "ref.feature_projector.2"); // {Wp, Hp, 512, 1}
+    if (p16) a_cond = ggml_cast(gc, a_cond, GGML_TYPE_F32);
+    if (!zc()) ggml_set_output(a_cond);
+    if (zc()) {
+        // lev18a: also emit the SLOT-MAJOR layout graph B gathers by, so the
+        // condition never round-trips through the host. LAYOUT (iron rule #4):
+        //   a_cond   = {Wp, Hp, 512, 1} contiguous, flat x + Wp*y + Wp*Hp*ch
+        //              ([ch][y][x], x fastest)
+        //   a_cond_t = {512, Hp*Wp} row-major, flat ch + 512*t, t = y*Wp + x
+        //              ([t][ch], ch fastest)
+        // reshape {T,1,512} (strides 4, 4, Wp*Hp*4) -> permute(2,0,1,3) -> cont
+        // reproduces upload_cond's c2[t*512+ch] = host_cond[ch*Hp*Wp + t]
+        // value for value (a pure transpose of the same floats).
+        a_cond_t = ggml_cont(
+            gc, ggml_permute(
+                   gc, ggml_reshape_3d(gc, a_cond, Wp * Hp, 1, 512),
+                   2, 0, 1, 3));
+        ggml_set_output(a_cond_t);
+        // run() hands graph B this tensor; it is already the gather layout
+        a_cond = a_cond_t;
+    }
+    ggml_tensor* a_coarse = nullptr;
+    if (dg_on) {
+        // lev20 C0: the official coarse depth exp().clamp_min(1e-6).log()
+        // computed where the plane already is. LAYOUT: a_rays_ld
+        // {W,H,3,1} = planes x | y | log_depth, each n = w + W*h fastest,
+        // so plane 2 is the byte range [2*N0*4, 3*N0*4) as a {1, N0} row
+        // (same flat layout as b_residual and g_ld). clamp(min, FLT_MAX) is
+        // clamp_min here: exp() is never > FLT_MAX for finite inputs, so
+        // in-range values pass through untouched.
+        ggml_tensor* ldraw = ggml_view_2d(gc, a_rays_ld, 1, N0, sizeof(float),
+                                          (size_t)2 * N0 * sizeof(float));
+        ggml_tensor* e = ggml_exp(gc, ldraw);
+        e = ggml_clamp(gc, e, 1e-6f, 3.402823466e38f);
+        a_coarse = ggml_cpy(gc, ggml_log(gc, e),
+                            ggml_view_2d(gc, g_ld, 1, N0, sizeof(float), 0));
+    }
+
+    graph_a = ggml_new_graph_custom(gc, kNodesA, false);
+    ggml_build_forward_expand(graph_a, a_rays_ld);
+    ggml_build_forward_expand(graph_a, a_conf);
+    ggml_build_forward_expand(graph_a, a_cond);
+    if (dg_on) ggml_build_forward_expand(graph_a, a_coarse);
+    agalloc = ggml_gallocr_new(ggml_backend_get_default_buffer_type(be.handle));
+    if (zc()) {
+        // external (never gallocr-owned) leaf: its data lives in the MAIN
+        // graph's buffer; pitfall #16 applies only to buffers gallocr reuses
+        if (!out_geom || !out_geom->data) {
+            log_error("pi4: lev18a needs an allocated out_geom");
+            return false;
+        }
+        if (ggml_backend_tensor_alloc(out_geom->buffer, a_geom, out_geom->data) !=
+            GGML_STATUS_SUCCESS) {
+            log_error("pi4: a_geom alias allocation failed");
+            return false;
+        }
+        a_idx_host.resize((size_t)P * S);
+        for (int i = 0; i < P * S; i++) a_idx_host[(size_t)i] = i;
+    }
+    abuf = ggml_backend_alloc_ctx_tensors(actx, be.handle);
+    a_ph16 = false;
+    if (!abuf) return false;
+    if (!ggml_gallocr_alloc_graph(agalloc, graph_a)) {
+        log_error("pi4: graph A allocation failed");
+        return false;
+    }
+    for (int l = 0; l < 5; l++)
+        ggml_backend_tensor_set(a_uv[l], host_uv[l].data(), 0,
+                                host_uv[l].size() * sizeof(float));
+    float epsv = 1e-5f;
+    ggml_backend_tensor_set(in_eps4, &epsv, 0, sizeof(float));
+    log_info("pi4: graph A built (%d nodes)", ggml_graph_n_nodes(graph_a));
+    return true;
+}
+
+// -----------------------------------------------------------------
+// Graph B (per frame per iteration): SparseUNet over the 4D (row, col,
+// zbin) grid. All connectivity is data-dependent and computed on the host
+// (build_refiner_indices); the graph consumes fixed-capacity index inputs
+// with a sentinel zero row appended to every gathered feature.
+bool VGGTRuntime::Pi4Impl::build_graph_b() {
+    static const int kCh[5] = {32, 64, 128, 256, 512};
+    // active-set widths follow n_alive[] (computed by build_refiner_indices
+    // right before this call); level 0 is always fully dense (H*W slots)
+    auto al = [&](int l) { return l == 0 ? N0 : (int64_t)gb_caps[l]; };
+    bctx = ggml_init({ggml_tensor_overhead() * 256, nullptr, true});
+    if (!bctx) return false;
+    b_feat = ggml_new_tensor_2d(bctx, GGML_TYPE_F32, 3, N0);
+    ggml_set_input(b_feat);
+    if (!zc()) {
+        b_cond = ggml_new_tensor_2d(bctx, GGML_TYPE_F32, 512, Hp * Wp);
+        ggml_set_input(b_cond);
+    }
+    for (int l = 0; l < 5; l++) {
+        b_idx[l] = ggml_new_tensor_1d(bctx, GGML_TYPE_I32, al(l) * 27);
+        ggml_set_input(b_idx[l]);
+    }
+#ifdef MAP_USE_VULKAN
+    // lev14 Gap1 S5: the bins / chain inputs (ld, bins, bminmax) live in the
+    // dedicated vkpool buffer, not in bctx (they must survive graph-B
+    // rebuilds and exist before the first build).
+    if (vk_conv0()) {
+        b_zbin0 = ggml_new_tensor_1d(bctx, GGML_TYPE_I32, N0);
+        ggml_set_input(b_zbin0);
+    }
+#endif
+    for (int l = 0; l < 4; l++) {
+        for (int k = 0; k < 8; k++) {
+            b_pool_idx[l][k] = ggml_new_tensor_1d(bctx, GGML_TYPE_I32,
+                                                  al(l + 1));
+            ggml_set_input(b_pool_idx[l][k]);
+        }
+        b_pool_inv[l] = ggml_new_tensor_2d(bctx, GGML_TYPE_F32, 1, al(l + 1));
+        ggml_set_input(b_pool_inv[l]);
+        // up-path index i targets level lt = 3 - i (up_stages.i /
+        // upsample_blocks.i live at level lt)
+        b_up_idx[l] = ggml_new_tensor_1d(bctx, GGML_TYPE_I32, al(3 - l));
+        ggml_set_input(b_up_idx[l]);
+    }
+    b_cond_idx = ggml_new_tensor_1d(bctx, GGML_TYPE_I32, al(4));
+    ggml_set_input(b_cond_idx);
+    // sentinel zero rows for every level's channel width. lev20: created in
+    // bctx (the ctx buffer, external to bgalloc), NOT in the graph context.
+    // A graph-context tensor is allocated by the gallocr and FREED after its
+    // last in-graph consumer (pitfall #16: the INPUT flag only orders the
+    // allocation, it does not pin the bytes) -- a later small tensor then
+    // lands on the same block and the "zero" row is garbage from the next
+    // compute on. EVIDENCE (teaser 512x512 S=2 f16, CUDA, dg A/B): the first
+    // compute after the build was clean, every later one read stale rows,
+    // so the output depended on the run index (run 2 vs 1 mean|d| 0.20) and
+    // on the gallocr plan (dg's two extra graph-B nodes moved the block
+    // reuse: depth mean -2.4%, local_points med_rel vs torch 0.017 vs 0.010,
+    // gate max 8.2 > 6.8). Pinning the five h[] tensors with set_output
+    // made every run and both modes agree (med 0.0071) -- that plan simply
+    // never reused the zbuf blocks. With the rows in bctx the gallocr skips
+    // them (data already set) on every backend.
+    ggml_tensor* zbuf[5];
+    for (int l = 0; l < 5; l++) {
+        zbuf[l] = ggml_new_tensor_3d(bctx, GGML_TYPE_F32, kCh[l], 1, 1);
+        ggml_set_input(zbuf[l]);   // uploaded as zeros once (with bbuf below)
+        zero_row_b[l] = zbuf[l];
+    }
+
+    const size_t kNodesB = 8192;
+    ggml_init_params gp{ggml_tensor_overhead() * kNodesB +
+                            ggml_graph_overhead_custom(kNodesB, false),
+                        nullptr, true};
+    ggml_context* gc = ggml_init(gp);
+    if (!gc) return false;
+
+    // lev23 (CUDA): graph_b exists from here because aug_cpy appends its
+    // cpy nodes to it directly -- the gather reads `full`, an input leaf, so
+    // nothing on the b_residual chain would otherwise keep the cpy on the
+    // main chain (pitfall #8). The final expand below adds the rest.
+    augcpy = getenv("MAPGGML_NO_AUGCPY") == nullptr &&
+             be.name.rfind("CUDA", 0) == 0;
+    graph_b = ggml_new_graph_custom(gc, kNodesB, false);
+    // pool/up gather source: x padded with the zero row, in x's own type.
+    // `full` is the level's persistent buffer, created on first use.
+    auto pad = [&](ggml_tensor* x, int l, ggml_tensor** full) -> ggml_tensor* {
+        if (!augcpy) return ggml_concat(gc, x, zbuf[l], 1);   // {C, cap+1}
+        if (!*full) {
+            *full = ggml_new_tensor_2d(bctx, x->type, x->ne[0], x->ne[1] + 1);
+            ggml_set_input(*full);
+        }
+        return aug_cpy(gc, x, *full);
+    };
+
+    // level 0 features: input_proj on ALL slots (every pixel is active)
+    ggml_tensor* h[5];
+    h[0] = lin(gc, b_feat, w("ref.network.input_proj.weight"),
+               w("ref.network.input_proj.bias"));            // {32, N0}
+
+    // down path: 4 stages of residual + pool + linear
+    ggml_tensor* skip[4];
+    for (int l = 0; l < 4; l++) {
+        h[l] = residual_body(gc, h[l], l,
+                             "ref.network.down_stages." + std::to_string(l) + ".0");
+        skip[l] = h[l];
+        // sparse pool (2,2,mean): sum of 8 gathered members x 1/count
+        ggml_tensor* aug = pad(h[l], l, h[l]->type == GGML_TYPE_F16
+                                            ? &aug16_b[l] : &aug32_b[l]);  // {C, cap+1}
+        ggml_tensor* psum = nullptr;
+#ifdef MAP_USE_CUDA
+        // lev24 (patch 0003): on CUDA the 8 x get_rows + 7 x add chain is one
+        // fused kernel over (aug, the 8 index inputs) -- the same strictly
+        // left-to-right f32 sum, bit-identical, but it no longer materializes
+        // 8 x {C, cap} F32 temporaries per pool. MAPGGML_NO_POOLFUSE=1 restores
+        // the chain (same-binary control arm). Vulkan/CPU keep the chain.
+        static const bool no_poolfuse = getenv("MAPGGML_NO_POOLFUSE") != nullptr;
+        if (be.name.rfind("CUDA", 0) == 0 && !no_poolfuse) {
+            ggml_tensor* args[9] = { aug,
+                                     b_pool_idx[l][0], b_pool_idx[l][1],
+                                     b_pool_idx[l][2], b_pool_idx[l][3],
+                                     b_pool_idx[l][4], b_pool_idx[l][5],
+                                     b_pool_idx[l][6], b_pool_idx[l][7] };
+            psum = ggml_custom_4d(gc, GGML_TYPE_F32, aug->ne[0],
+                                  b_pool_idx[l][0]->ne[0], 1, 1, args, 9,
+                                  ggml_cuda_refiner_pool_fun, 1, nullptr);
+        } else
+#endif
+        {
+            for (int k = 0; k < 8; k++) {
+                ggml_tensor* g = ggml_get_rows(gc, aug, b_pool_idx[l][k]);
+                psum = (k == 0) ? g : ggml_add(gc, psum, g);
+            }
+        }
+        ggml_tensor* pmean = ggml_mul(gc, psum, b_pool_inv[l]);
+        h[l + 1] = lin(gc, pmean,
+                       w(("ref.network.downsample_blocks." + std::to_string(l) +
+                          ".linear.weight").c_str()),
+                       w(("ref.network.downsample_blocks." + std::to_string(l) +
+                          ".linear.bias").c_str()));
+    }
+    h[4] = residual_body(gc, h[4], 4, "ref.network.down_stages.4.0");
+
+    // bottleneck: condition gather + fuse + residual
+    ggml_tensor* b_cond_src = b_cond;
+    if (zc()) {
+        // lev18a: cross-graph read of graph A's a_cond_t output. Same layout
+        // as the b_cond upload: {512, Hp*Wp} row-major, flat ch + 512*t.
+        // lev20: an ALIAS LEAF, NOT ggml_view_2d (same reason as graph D). A
+        // view's src[0] is a_cond_t and the graph visitor walks its history,
+        // so graph B carried the whole DepthRefiner feature_projector chain
+        // (GET_ROWS l0, concat uv, im2col, MUL_MAT, GELU, im2col, MUL_MAT,
+        // permute/cont: 24 nodes f32 / 37 f16) and RE-RAN it on every one of
+        // the 6 refiner iterations, writing through the stale graph-A data
+        // pointers into graph A's buffer. EVIDENCE (teaser 512x512 S=2, CUDA,
+        // f32 weights, dg): a_rays_ld / a_conf were valid right after graph A
+        // and garbage after the first graph-B compute; 25 graph-B nodes held
+        // a_conf's own buffer object, the 4 MB im2col CONT sat exactly over
+        // a_rays_ld (the block was free after its last graph-A consumer and
+        // reused by the output in graph A's plan; re-executing the early node
+        // overwrote it). dg OFF never saw it because it reads the planes
+        // BEFORE graph B; f16 only missed it by plan luck. dg requires graph
+        // A to be allocated already (graph B is built lazily in run()), so
+        // the address is final here; a plain leaf needs no gallocr block.
+        if (a_cond_t->data) {
+            b_cond_src = ggml_new_tensor_2d(gc, GGML_TYPE_F32, 512, Hp * Wp);
+            b_cond_src->data = a_cond_t->data;
+            b_cond_src->buffer = a_cond_t->buffer;
+        } else {
+            // unreachable in production; keeps an unallocated a_cond_t
+            // working instead of binding a null pointer
+            b_cond_src = ggml_view_2d(gc, a_cond_t, 512, Hp * Wp,
+                                      (size_t)512 * sizeof(float), 0);
+        }
+    }
+    ggml_tensor* cond_g = ggml_get_rows(gc, b_cond_src, b_cond_idx);  // {512, cap4}
+    ggml_tensor* fused = ggml_concat(gc, h[4], cond_g, 0);        // {1024, cap4}
+    fused = lin(gc, fused, w("ref.network.fuse_proj.0.weight"),
+                w("ref.network.fuse_proj.0.bias"));
+    fused = ggml_silu(gc, fused);
+    fused = lin(gc, fused, w("ref.network.fuse_proj.2.weight"),
+                w("ref.network.fuse_proj.2.bias"));               // {512, cap4}
+    h[4] = residual_body(gc, fused, 4, "ref.network.bottleneck_stage.0");
+
+    // up path: linear -> nearest upsample to skip coords -> + skip -> residual
+    for (int i = 0; i < 4; i++) {
+        const int lt = 3 - i, ls = lt + 1;
+        ggml_tensor* hu = lin(gc, h[ls],
+                              w(("ref.network.upsample_blocks." + std::to_string(i) +
+                                 ".linear.weight").c_str()),
+                              w(("ref.network.upsample_blocks." + std::to_string(i) +
+                                 ".linear.bias").c_str()));     // {C_lt, cap_ls}
+        ggml_tensor* aug = pad(hu, lt, hu->type == GGML_TYPE_F16
+                                       ? &aug16u_b[lt] : &aug32u_b[lt]);
+        ggml_tensor* hg = ggml_get_rows(gc, aug, b_up_idx[i]);  // {C_lt, cap_lt}
+        ggml_tensor* hh = ggml_add(gc, skip[lt], hg);
+        h[lt] = residual_body(gc, hh, lt,
+                              "ref.network.up_stages." + std::to_string(i) + ".0");
+    }
+    b_residual = lin(gc, h[0], w("ref.network.out_proj.weight"),
+                     w("ref.network.out_proj.bias"));           // {1, N0}
+    ggml_set_output(b_residual);
+
+    ggml_build_forward_expand(graph_b, b_residual);
+    if (dg_on) {
+        // lev20 C1: log_depth = log_depth + residual (official, same op
+        // order), written straight into g_ld. The read view and the write
+        // view are two tensors over the same {1, N0} bytes; graph B never
+        // reads g_ld before this node (its ld input is b_feat, filled by the
+        // index kernels ahead of the compute), so the add completes on the
+        // stream before the copy overwrites it. Rebuilt with graph B since
+        // it references b_residual.
+        ggml_tensor* ld_in = ggml_view_2d(gc, g_ld, 1, N0, sizeof(float), 0);
+        ggml_tensor* ld_out = ggml_view_2d(gc, g_ld, 1, N0, sizeof(float), 0);
+        ggml_build_forward_expand(graph_b,
+            ggml_cpy(gc, ggml_add(gc, ld_in, b_residual), ld_out));
+        if (epi()) {   // lev21: final-layout epilogue on graph B's tail
+            build_epilogue(gc);
+            ggml_build_forward_expand(graph_b, d_lp);
+            ggml_build_forward_expand(graph_b, d_cf);
+        }
+    }
+    bctxg = gc;
+    bgalloc = ggml_gallocr_new(ggml_backend_get_default_buffer_type(be.handle));
+    bbuf = ggml_backend_alloc_ctx_tensors(bctx, be.handle);
+    if (!bbuf) return false;
+    if (!ggml_gallocr_alloc_graph(bgalloc, graph_b)) {
+        log_error("pi4: graph B allocation failed");
+        return false;
+    }
+    for (int l = 0; l < 5; l++) {
+        std::vector<float> z(kCh[l], 0.0f);
+        ggml_backend_tensor_set(zbuf[l], z.data(), 0, kCh[l] * sizeof(float));
+    }
+    // lev23: only the sentinel row (the last one) needs zeroing -- every
+    // other row is overwritten by its cpy before the first gather reads it.
+    if (augcpy) {
+        auto zrow = [](ggml_tensor* t) {
+            if (!t) return;
+            const size_t es = ggml_element_size(t);
+            ggml_backend_tensor_memset(t, 0, (size_t)(t->ne[1] - 1) * t->ne[0] * es,
+                                       (size_t)t->ne[0] * es);
+        };
+        for (int l = 0; l < 5; l++) {
+            zrow(aug16_b[l]);
+            if (l < 4) {
+                zrow(aug32_b[l]);
+                zrow(aug16u_b[l]);
+                zrow(aug32u_b[l]);
+            }
+        }
+    }
+    log_info("pi4: graph B built (%d nodes%s)", ggml_graph_n_nodes(graph_b),
+             (dg_on && epi()) ? " + lev21 epilogue" : "");
+    return true;
+}
+
+// lev20: is the device-side geometry glue available for this runtime?
+// Requirements: zero-copy hand-offs (zc), a GPU index path (CUDA patch 0009 /
+// Vulkan patches 0016-0019) and no dump (the dumps read the host copies).
+// Decided once in build_graph_a, BEFORE any graph exists, so the graph
+// shapes are fixed for the lifetime of the runtime.
+bool VGGTRuntime::Pi4Impl::devglue() {
+    // runtime (not compile-time) dump guard: the dump hooks read the host
+    // copies; a dump build that is not dumping keeps the device glue
+    // (build-cuda has always been configured with MAPGGML_ENABLE_DUMP=ON)
+    if (MAP_DUMP_ACTIVE()) return false;
+    static const bool off = getenv("MAPGGML_NO_DEVGLUE") != nullptr;
+    if (off || !zc()) return false;
+    if (be.name.rfind("CUDA", 0) == 0) {
+#ifdef MAP_USE_CUDA
+        return gpu_idx_enabled();
+#else
+        return false;
+#endif
+    }
+    if (be.name.rfind("Vulkan", 0) == 0) {
+#ifdef MAP_USE_VULKAN
+        // vk_scratch() allocates the pool tables up front: with the glue there
+        // is no later lazy allocation point before the first bins call
+        return vk_idx_enabled() && vk_scratch();
+#else
+        return false;
+#endif
+    }
+    return false;
+}
+
+// lev20 graph D: the per-view epilogue, once per view after the 3 refiner
+// iterations. Official (host loop it replaces):
+//     dpt = exp(log_depth);  points = [rays * dpt * scale | dpt * scale];
+//     conf  = sigmoid(confidence logits)
+// LAYOUT: inputs are {1, N0} alias leaves over the graph-A planes and g_ld
+// (n = w + W*h fastest); d_out = concat(x, y, z, cf, dim 0) = {4, N0}, i.e.
+// PIXEL-interleaved [x_n, y_n, z_n, c_n] at flat 4n + c (ne0 fastest; a
+// concat along ne0 of four {1, N0} rows stacks them along ne0, NOT
+// plane-major -- the first read used the plane-major guess and produced
+// garbage conf values of ~21). Read back with ONE tensor_get. Mul order
+// matches the host loop ((r*d)*s); only the exp/sigmoid implementations
+// differ (GPU math libs vs libm).
+bool VGGTRuntime::Pi4Impl::build_graph_d() {
+    dctx = ggml_init({ggml_tensor_overhead() * 16, nullptr, true});
+    dctxg = ggml_init({ggml_tensor_overhead() * 32 +
+                           ggml_graph_overhead_custom(32, false),
+                       nullptr, true});
+    if (!dctx || !dctxg) return false;
+    // Alias leaves over graph-A/main-graph outputs. NOT ggml_view_*: a view's
+    // src[0] is the base tensor, and the graph visitor follows src into the
+    // base's history (the whole point head behind a_rays_ld -> the 32-slot
+    // graph's hash set overflowed: ggml.c GGML_HASHSET_FULL assert). A plain
+    // tensor with data/buffer pointing at the same storage is a leaf for the
+    // visitor, and gallocr skips tensors that already have data.
+    ggml_tensor* ld = dg_alias(dctxg, g_ld, 0);
+    ggml_tensor* rx = dg_alias(dctxg, a_rays_ld, 0);              // x plane
+    ggml_tensor* ry = dg_alias(dctxg, a_rays_ld, (int64_t)N0 * 4);  // y plane
+    ggml_tensor* cl = dg_alias(dctxg, a_conf, 0);
+    ggml_tensor* sc = dg_scale(dctxg);                          // {1} metric scale
+    ggml_context* gc = dctxg;
+    ggml_tensor* d = ggml_exp(gc, ld);
+    ggml_tensor* x = ggml_mul(gc, ggml_mul(gc, rx, d), sc);
+    ggml_tensor* y = ggml_mul(gc, ggml_mul(gc, ry, d), sc);
+    ggml_tensor* z = ggml_mul(gc, d, sc);
+    ggml_tensor* cf = ggml_sigmoid(gc, cl);
+    d_out = ggml_concat(gc, ggml_concat(gc, ggml_concat(gc, x, y, 0), z, 0),
+                        cf, 0);                                // {4, N0}
+    ggml_set_output(d_out);
+    graph_d = ggml_new_graph_custom(gc, 32, false);
+    ggml_build_forward_expand(graph_d, d_out);
+    dgalloc = ggml_gallocr_new(ggml_backend_get_default_buffer_type(be.handle));
+    if (!ggml_gallocr_alloc_graph(dgalloc, graph_d)) {
+        log_error("pi4: graph D allocation failed");
+        return false;
+    }
+    log_info("pi4: graph D built (%d nodes)", ggml_graph_n_nodes(graph_d));
+    return true;
+}
+
+// Alias leaf: a plain {1, N0} 2-D tensor whose data/buffer point at `base`'s
+// storage (see build_graph_d for why a view is not usable here). It MUST
+// stay 2-D with ne0 == 1: ggml_concat along dim 0 of two {1, N0} tensors is
+// the pixel-interleaved {2, N0} packing (result[i, n] = src_i[0, n]); the
+// same concat on 1-D {N0} tensors would give the plane-major {2N0}.
+ggml_tensor* VGGTRuntime::Pi4Impl::dg_alias(ggml_context* ctx,
+                                           const ggml_tensor* base,
+                                           int64_t off_bytes) const {
+    ggml_tensor* t = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 1, N0);
+    t->data = (char*)base->data + off_bytes;
+    t->buffer = base->buffer;
+    return t;
+}
+
+// {1} alias leaf over the main graph's out_scale.
+ggml_tensor* VGGTRuntime::Pi4Impl::dg_scale(ggml_context* ctx) const {
+    ggml_tensor* t = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, 1);
+    t->data = out_scale->data;
+    t->buffer = out_scale->buffer;
+    return t;
+}
+
+// lev21: the graph-D math in its final layouts. Same inputs (alias leaves
+// over g_ld / a_rays_ld / a_conf / out_scale), same op order ((r*d)*s), so
+// the values are bit-identical to graph D's d_out -- only the packaging
+// differs: {3,N0} = [x,y,z] pixel-interleaved and {1,N0} = conf.
+// LAYOUT (iron rule #4): both tensors are ne0-fastest with n = w + W*h, the
+// exact bytes of out.local_points[s] (torch (H,W,3) C-order) and out.conf[s].
+void VGGTRuntime::Pi4Impl::build_epilogue(ggml_context* gc) {
+    ggml_tensor* ld = dg_alias(gc, g_ld, 0);
+    ggml_tensor* rx = dg_alias(gc, a_rays_ld, 0);
+    ggml_tensor* ry = dg_alias(gc, a_rays_ld, (int64_t)N0 * 4);
+    ggml_tensor* cl = dg_alias(gc, a_conf, 0);
+    ggml_tensor* sc = dg_scale(gc);
+    ggml_tensor* d = ggml_exp(gc, ld);
+    ggml_tensor* x = ggml_mul(gc, ggml_mul(gc, rx, d), sc);
+    ggml_tensor* y = ggml_mul(gc, ggml_mul(gc, ry, d), sc);
+    ggml_tensor* z = ggml_mul(gc, d, sc);
+    d_lp = ggml_concat(gc, ggml_concat(gc, x, y, 0), z, 0);   // {3, N0}
+    d_cf = ggml_sigmoid(gc, cl);                              // {1, N0}
+    ggml_set_output(d_lp);
+    ggml_set_output(d_cf);
+}
+
+// lev20 correctness-only path: the Vulkan device index path failed mid-frame
+// (alloc failure / corrupt reduction) and run() is about to continue on the
+// host loop, which needs host ld / rx / ry / conf. Materializes them from
+// the device tensors (g_ld holds the CURRENT log-depth: coarse + the
+// residuals of the iterations already done on device, so the host loop
+// continues from the same state). Returns false on a readback failure.
+bool VGGTRuntime::Pi4Impl::dg_host_fallback(
+        std::vector<float>& ld, std::vector<float>& rx,
+        std::vector<float>& ry, std::vector<float>& raysld,
+        std::vector<float>& confp, int s, VGGTOutputs& out) {
+    ld.resize((size_t)N0);
+    rx.resize((size_t)N0);
+    ry.resize((size_t)N0);
+    raysld.resize((size_t)W * H * 3);
+    confp.resize((size_t)W * H);
+    ggml_backend_tensor_get(g_ld, ld.data(), 0, (size_t)N0 * sizeof(float));
+    ggml_backend_tensor_get(a_rays_ld, raysld.data(), 0,
+                            (size_t)W * H * 3 * sizeof(float));
+    ggml_backend_tensor_get(a_conf, confp.data(), 0,
+                            (size_t)W * H * sizeof(float));
+    for (int n = 0; n < N0; n++) {
+        const int h = n / W, w2 = n % W;
+        rx[n] = raysld[(size_t)w2 + (size_t)W * h];
+        ry[n] = raysld[(size_t)w2 + (size_t)W * h + (size_t)W * H];
+        out.conf[(size_t)s * H * W + n] =
+            1.0f / (1.0f + std::exp(-confp[(size_t)w2 + (size_t)W * h]));
+    }
+    return true;
+}
+
+// lev23: the sentinel-padded copy of x without ggml_concat. nsys (teaser
+// 512x512 S=2, CUDA f16, graph B = 369 kernels / 11.3 ms per iteration):
+// concat_cont x31 = 0.68 ms (6%) -- one block per row at ~180 GB/s, each one
+// materializing a WHOLE activation a second time only to append the zero
+// row that sentinel indices address. Instead the {C, cap+1} augmented
+// tensor is a persistent bctx buffer whose last row is zero for the
+// lifetime of graph B (nothing targets it: the cpy covers the first cap
+// rows) and the conversion/copy goes straight into a view of it: ONE cpy
+// kernel replaces cast + concat (f32 pool/up sources: a D2D memcpy).
+// Bit-identical: CUDA ggml_cast f32->f16 IS ggml_cuda_cpy<float, half>
+// (ggml.c builds CAST as a CPY), the kernel that used to feed concat, and
+// the remaining bytes are copied verbatim. CUDA only -- the Vulkan and CPU
+// graphs are untouched so their md5s cannot move. MAPGGML_NO_AUGCPY=1 is
+// the same-binary control arm.
+ggml_tensor* VGGTRuntime::Pi4Impl::aug16(int level) {
+    if (!aug16_b[level]) {
+        // {C_l, al(l)+1}: level 0 is always dense (N0 slots), the others
+        // follow the graph-B capacity; never rebuilt smaller while alive.
+        static const int kCh[5] = {32, 64, 128, 256, 512};
+        const int64_t rows = (level == 0 ? (int64_t)N0 : (int64_t)gb_caps[level]) + 1;
+        aug16_b[level] = ggml_new_tensor_2d(bctx, GGML_TYPE_F16, kCh[level], rows);
+        ggml_set_input(aug16_b[level]);
+    }
+    return aug16_b[level];
+}
+
+ggml_tensor* VGGTRuntime::Pi4Impl::aug_cpy(ggml_context* ctx, ggml_tensor* x,
+                                          ggml_tensor* full) {
+    // x {C, cap} -> full {C, cap+1}, same C; the zero row is column cap
+    if (full->ne[0] != x->ne[0] || full->ne[1] != x->ne[1] + 1) {
+        log_error("pi4: lev23 aug buffer shape mismatch (level %s: %lldx%lld vs %lldx%lld)",
+                  x->name, (long long)x->ne[0], (long long)x->ne[1],
+                  (long long)full->ne[0], (long long)full->ne[1]);
+        return nullptr;
+    }
+    ggml_tensor* dst = ggml_view_2d(ctx, full, x->ne[0], x->ne[1],
+                                   x->ne[0] * (int64_t)ggml_element_size(full), 0);
+    ggml_build_forward_expand(graph_b, ggml_cpy(ctx, x, dst));
+    return full;
+}
+
+// SparseResidual body at `level`: silu(LN(x, 1e-6)) -> submconv -> silu ->
+// submconv -> +x. LN affine params broadcast over the slot axis.
+ggml_tensor* VGGTRuntime::Pi4Impl::residual_body(ggml_context* ctx,
+                                                 ggml_tensor* x, int level,
+                                                 const std::string& p) {
+    ggml_tensor* r = ln(ctx, x, w((p + ".norm1.weight").c_str()),
+                        w((p + ".norm1.bias").c_str()), 1e-6f);
+    r = ggml_silu(ctx, r);
+    r = submconv(ctx, r, level, p + ".conv1");
+    r = ggml_silu(ctx, r);
+    r = submconv(ctx, r, level, p + ".conv2");
+    return ggml_add(ctx, x, r);
+}
+
+// Submanifold conv3x3x3 as a single im2col GEMM. The 27 neighbor gathers
+// merge into one get_rows over the slot-major index vector [t*27 + k];
+// its {C, cap*27} output reshapes to the im2col matrix {27*C, cap} (each
+// slot's 27 neighbors x C channels contiguous, ne0-fast). The converter
+// stores the FlexGEMM weight (out,3,3,3,in) as {27*C, C} in the same
+// k = k0*9 + k1*3 + k2 order, so one mul_mat replaces 27 strided-slice
+// GEMMs + 26 adds (82 graph nodes -> 4). Missing/off-grid neighbors use
+// the sentinel zero row in the augmented source. Numerically identical
+// to the per-offset sum (block-matrix identity); only the fp accumulation
+// order inside the GEMM changes.
+ggml_tensor* VGGTRuntime::Pi4Impl::submconv(ggml_context* ctx,
+                                            ggml_tensor* x, int level,
+                                            const std::string& p) {
+    const int64_t Cc = x->ne[0];
+    const int64_t cap = x->ne[1];
+    ggml_tensor* wgt = w((p + ".weight").c_str());              // {27*C, C}
+    // CUDA bandwidth experiment: the level-0 im2col is 27*C*cap*4 B =
+    // 7.2 GB at 512x512 S=2, written by get_rows and re-read by mul_mat
+    // (~14.5 GB traffic per conv — the refiner's dominant cost). Gathering
+    // in F16 halves that traffic and the f16xf16 mul_mat runs tensor cores
+    // (f32 accumulation). Activations pick up ~5e-4 rel f16 rounding; the
+    // gate floors decide whether it stays. CPU keeps f32 (the f16-weight
+    // mul_mat shape family is broken there, see lin()). Vulkan runs the
+    // same im2col-f16 branch at every level: a fused gather+GEMM compute
+    // shader was prototyped (archived patch 0007, results/pi4/p0007_negative)
+    // but its scalar FMA loop measured 5.7 ms/conv vs 1.8 ms for the
+    // tensor-core im2col-f16 mul_mat — Vulkan's coopmat-less GEMM already
+    // wins, so the fusion was reverted (2026-11-23).
+    // lev15 (patch 0020) revisits it as a coopmat2 kernel whose B operand is
+    // decoded by an inline row gather (no materialized im2col): microbench
+    // tests/submconv_vk_probe.cpp, warm clocks, lvl0 1.200 -> 0.363 ms (3.3x),
+    // lvl1 0.620 -> 0.230 ms (2.7x); Co >= 128 keeps im2col below.
+    const bool f16path = be.name.rfind("CUDA", 0) == 0 ||
+                         be.name.rfind("Vulkan", 0) == 0;
+#ifdef MAP_USE_VULKAN
+    static const bool no_vk_tc = getenv("MAPGGML_NO_VK_SUBM_TC") != nullptr;
+    if (f16path && Cc <= 64 && !no_vk_tc && !f16a() &&
+        be.name.rfind("Vulkan", 0) == 0) {
+        ggml_tensor* x16 = ggml_cast(ctx, x, GGML_TYPE_F16);
+        ggml_tensor* w16 = ggml_cast(ctx, wgt, GGML_TYPE_F16);
+        ggml_tensor* args[3] = { x16, b_idx[level], w16 };
+        ggml_tensor* mk = ggml_custom_4d(ctx, GGML_TYPE_F32, Cc, cap, 1, 1,
+                                         args, 3, ggml_vk_submconv_tc_fun,
+                                         /*n_tasks*/ 1, /*userdata*/ nullptr);
+        // graph_compute errors on an unsupported node instead of falling back,
+        // so a non-coopmat2 device must take the im2col path (mk stays orphaned)
+        if (ggml_backend_supports_op(be.handle, mk)) {
+            return ggml_add(ctx, mk,
+                            ggml_reshape_3d(ctx, w((p + ".bias").c_str()), Cc, 1, 1));
+        }
+    }
+#endif
+#ifdef MAP_USE_CUDA
+    // lev7 tensor-core fused gather+GEMM (mma.m16n8k16 f16, warp-autonomous
+    // cp.async): Co<=32 -> tc_v11 (ntiles-outer), 32<Co<=128 -> tc_v13
+    // (K-outer/co-inner + split-K atomicAdd). Microbench vs im2col-f16 on
+    // RTX 4090 (tests/submconv_bench.cu): lvl0 12.9x, lvl1 4.0x, lvl2 1.68x;
+    // Co>=256 measured NEGATIVE (0.87x/0.43x — acc register pressure +
+    // shrinking row grid vs cuBLAS deep tiling) and keeps the cuBLAS path
+    // below. The sentinel idx value cap reads the concatenated zero row
+    // directly; weights are pre-halved by a cast node. MAPGGML_NO_SUBMCONV_TC
+    // reverts to the scalar fused / im2col paths (same-binary A/B).
+    // The --f16-act precision tier KEEPS the scalar path: its gate floor
+    // was calibrated to the scalar summation order, and the tc order's
+    // ~1e-2 depth perturbation flips 105/515k tracks at depth
+    // discontinuities (tracks_3d max 1.77 -> 3.74 > 2.6 gate; the default
+    // tier's floor absorbs it, max 1.76). Chaotic-track sensitivity, not
+    // a kernel bug — outputs are run-to-run deterministic.
+    static const bool no_tc = getenv("MAPGGML_NO_SUBMCONV_TC") != nullptr;
+    if (f16path && Cc <= 128 && !no_tc && !f16a() &&
+        be.name.rfind("CUDA", 0) == 0) {
+        ggml_tensor* aug = augcpy
+            ? aug_cpy(ctx, x, aug16(level))   // lev23: f32->f16 cpy, no concat
+            : ggml_concat(ctx, ggml_cast(ctx, x, GGML_TYPE_F16),
+                          ggml_cast(ctx, zero_row_b[level], GGML_TYPE_F16), 1);
+        ggml_tensor* w16 = ggml_cast(ctx, wgt, GGML_TYPE_F16);
+        ggml_tensor* args[3] = { aug, b_idx[level], w16 };
+        ggml_tensor* bias = w((p + ".bias").c_str());
+        // lev24 (patch 0003): the bias add is folded into the kernel epilogue
+        // where the launch is not split-K (v11, or v13 with ksplit == 1; the
+        // atomicAdd order of a split launch is not reproducible, so those
+        // levels keep the graph-level add). Same single f32 rounding.
+        // MAPGGML_NO_TCBIAS=1 restores the add (same-binary control arm).
+        static const bool no_tcbias = getenv("MAPGGML_NO_TCBIAS") != nullptr;
+        if (!no_tcbias && ggml_cuda_submconv_tc_bias_foldable(cap, x->ne[0], Cc)) {
+            ggml_tensor* args4[4] = { aug, b_idx[level], w16, bias };
+            return ggml_custom_4d(ctx, GGML_TYPE_F32, Cc, cap, 1, 1,
+                                  args4, 4, ggml_cuda_submconv_tc_fun,
+                                  /*n_tasks*/ 1, /*userdata*/ nullptr);
+        }
+        ggml_tensor* mk = ggml_custom_4d(ctx, GGML_TYPE_F32, Cc, cap, 1, 1,
+                                         args, 3, ggml_cuda_submconv_tc_fun,
+                                         /*n_tasks*/ 1, /*userdata*/ nullptr);
+        return ggml_add(ctx, mk, ggml_reshape_3d(ctx, bias, Cc, 1, 1));
+    }
+    // Fused gather+GEMM kernel for the gather-bound levels (Co<=64 =
+    // levels 0/1, 12 of 22 convs per pass). The im2col path materializes
+    // 27x the activation traffic (7.2 GB per level-0 conv); the fused
+    // kernel gathers inside the K loop and stages the static weights in
+    // smem/registers once per block. Measured 5.67x (lvl0) / 1.56x (lvl1)
+    // vs im2col on RTX 4090 (tests/submconv_bench.cu). Deeper levels are
+    // compute-bound (same FLOPs, shrinking im2col) and keep the cuBLAS
+    // f16 path below. The sentinel idx value cap addresses a virtual zero
+    // row inside the kernel — no concat/zero-row upload needed. Weights
+    // stay F32 (converted during the one-time smem staging); activations
+    // pick up the same ~5e-4 rel f16 rounding as the im2col f16path.
+    if (f16path && Cc <= 64 && be.name.rfind("CUDA", 0) == 0) {
+        ggml_tensor* x16 = ggml_cast(ctx, x, GGML_TYPE_F16);
+        ggml_tensor* args[3] = { x16, b_idx[level], wgt };
+        ggml_tensor* mk = ggml_custom_4d(ctx, GGML_TYPE_F32, Cc, cap, 1, 1,
+                                         args, 3, ggml_cuda_submconv_fun,
+                                         /*n_tasks*/ 1, /*userdata*/ nullptr);
+        return ggml_add(ctx, mk,
+                        ggml_reshape_3d(ctx, w((p + ".bias").c_str()), Cc, 1, 1));
+    }
+#endif
+    ggml_tensor* aug;
+    if (!f16path) {
+        aug = ggml_concat(ctx, x, zero_row_b[level], 1);  // {C, cap+1}
+    } else if (augcpy) {
+        // lev23: the f32->f16 conversion IS the copy into the padded buffer
+        aug = aug_cpy(ctx, x, aug16(level));
+        wgt = ggml_cast(ctx, wgt, GGML_TYPE_F16);
+    } else {
+        ggml_tensor* src = ggml_cast(ctx, x, GGML_TYPE_F16);
+        wgt = ggml_cast(ctx, wgt, GGML_TYPE_F16);
+        ggml_tensor* zr = ggml_cast(ctx, zero_row_b[level], GGML_TYPE_F16);
+        aug = ggml_concat(ctx, src, zr, 1);  // concat needs same type
+    }
+    // CUDA: gather straight into F16 (ggml_get_rows_typed). The default F32
+    // result forces a lossless f16->f32->f16 round trip (get_rows writes 4 B
+    // per element, mul_mat then casts the whole im2col back to f16 for the
+    // tensor-core GEMM): profiled 6.9 ms/pass of convert_unary + 2x gather
+    // write traffic on the deep levels. The f16 result feeds mul_mat directly
+    // with bit-identical values (the round trip was exact).
+    ggml_tensor* g = f16path
+        ? ggml_get_rows_typed(ctx, aug, b_idx[level], GGML_TYPE_F16)
+        : ggml_get_rows(ctx, aug, b_idx[level]);            // {C, cap*27}
+    ggml_tensor* im2col = ggml_reshape_2d(ctx, g, Cc * 27, cap); // {27*C, cap}
+    ggml_tensor* mk = ggml_mul_mat(ctx, wgt, im2col);           // {C, cap} f32
+    return ggml_add(ctx, mk,
+                    ggml_reshape_3d(ctx, w((p + ".bias").c_str()), Cc, 1, 1));
+}
+
+// Host phase 1: active-set allocation from the current log-depth field.
+// level-0 active set = one slot per pixel at z = round(log_depth*256)-amin;
+// pooled levels allocate (r>>1, c>>1, z>>1) buckets in first-touch order
+// (deterministic). Only n_alive[]/slot coords are produced here; the index
+// fill (phase 2) happens after graph B's capacity decision, because its
+// sentinels must address the FINAL capacity's zero row.
+bool VGGTRuntime::Pi4Impl::build_refiner_slots(
+    const std::vector<float>& log_depth) {
+    const auto now = []() { return std::chrono::steady_clock::now(); };
+    const auto msb = [](std::chrono::steady_clock::time_point a,
+                        std::chrono::steady_clock::time_point b) {
+        return std::chrono::duration<double, std::milli>(b - a).count();
+    };
+    const auto tbin = now();
+    // bins = torch.round(log_depth*256) - amin (half-to-even rounding)
+    int bmin = INT_MAX, bmax = INT_MIN;
+    for (int n = 0; n < N0; n++) {
+        const int b = (int)std::nearbyintf(log_depth[n] * 256.0f);
+        bins_scratch[n] = b;
+        bmin = std::min(bmin, b);
+        bmax = std::max(bmax, b);
+    }
+    for (int n = 0; n < N0; n++) bins_scratch[n] -= bmin;
+    // probe reference (lev14 S1): the device twin must reproduce exactly
+    // these raw-bin extremes and the shifted bins below
+    host_bmin = bmin;
+    host_bmax = bmax;
+    ms_idx_bins += msb(tbin, now());
+    const auto tl0 = now();
+
+    // level 0: slot n = pixel n = (r = n/W, c = n%W, z = bins[n]); no
+    // lookup table needed (find_slot(0, ...) is never called — the level-0
+    // neighbor fill probes the dense bin grid directly).
+    da_gen++;
+    // shrink the z domain to the actual bin span (see da_table comment):
+    // level-l z = level-0 bin >> l, so (span >> l) + 1 covers every cell.
+    // zdom[0] keeps the OLD hard-cap semantics: find_slot(0, ...) is called
+    // by the pool fill and must reject z >= 1024 exactly as before.
+    // The table is allocated ONCE at the hard-cap size and only the
+    // Hl*Wl*zdom[l] prefix is addressed: span varies per iteration, and
+    // re-assigning on every size change would zero hundreds of MB per
+    // build (measured 60 ms/iter) — the gen stamp must never be cleared.
+    const int span = bmax - bmin;
+    zdom[0] = std::min(kRefinerZDomain, span + 1);
+    for (int l = 1; l < 5; l++) {
+        zdom[l] = std::min(kRefinerZDomain, (span >> l) + 1);
+        // table rows/pitch = the REACHABLE dims (child coords of an odd
+        // parent grid sit one past Hl; a Wl pitch would alias them into the
+        // next row — lev14 S3, same formula as the device chain)
+        const size_t cells = (size_t)Rh[l] * Rw[l] * kRefinerZDomain;
+        if (da_table[l].size() != cells)
+            da_table[l].assign(cells, DACell{0, -1});  // once; gen stamps
+    }                                                  // replace clearing
+    n_alive[0] = N0;
+    for (int n = 0; n < N0; n++) {
+        const int r = n / W, c = n % W;
+        slot_r[0][n] = r;
+        slot_c[0][n] = c;
+        slot_z[0][n] = bins_scratch[n];
+    }
+    ms_idx_lvl0 += msb(tl0, now());
+    const auto tpool = now();
+
+    // pooled levels: allocate buckets in first-touch order, count members.
+    // Every (row, col, zbin) triple gets its own slot — the official
+    // FlexGEMM hashmap semantics (a depth edge can pool into arbitrarily
+    // many z-bins per (row, col), so there is no per-cell z cap). The
+    // direct-address table covers the full bounded z domain, so the
+    // serial first-touch loop keeps the exact same slot ordering as the
+    // hashmap version (bit-identical indices).
+    // NOTE: a parallel first-touch (atomicMin earliest-parent + sort by
+    // first-touch order, bit-identical numbering) was measured SLOWER:
+    // 53 vs 20 ms/iter — the ft-prefix reset + CAS traffic + touched-sort
+    // + second counting pass cost more than the serial loop saves. The
+    // serial loop is a single dependent chain of L3-resident probes
+    // (after the z-domain shrink); keep it serial.
+    for (int l = 0; l < 4; l++) {
+        n_alive[l + 1] = 0;
+        slot_r[l + 1].clear();
+        slot_c[l + 1].clear();
+        slot_z[l + 1].clear();
+        for (int t = 0; t < n_alive[l]; t++) {
+            const int r2 = slot_r[l][t] >> 1, c2 = slot_c[l][t] >> 1,
+                      z2 = slot_z[l][t] >> 1;
+            // z2 >= zdom[l+1] needs a level-0 bin span wider than the
+            // domain (e^4 ~ 55x at the hard cap). Such cells were never
+            // addressable by find_slot (same bounds check), so dropping
+            // them leaves every neighbor/pool/upsample lookup identical;
+            // only the slot NUMBERING of later cells would shift, and no
+            // gate frame set comes close to that depth span.
+            if (z2 >= zdom[l + 1]) continue;
+            DACell& cell =
+                da_table[l + 1][((size_t)r2 * Rw[l + 1] + c2) *
+                                 zdom[l + 1] + z2];
+            if (cell.gen != da_gen) {
+                const int slot = n_alive[l + 1]++;
+                cell.gen = da_gen;
+                cell.slot = slot;
+                slot_r[l + 1].push_back(r2);
+                slot_c[l + 1].push_back(c2);
+                slot_z[l + 1].push_back(z2);
+                pool_cnt[slot] = 1;
+            } else {
+                pool_cnt[cell.slot]++;
+            }
+        }
+#ifdef MAP_USE_VULKAN
+        // lev14 S2/S3 probe reference: pool_cnt is SHARED across levels (deeper
+        // levels overwrite it), so every level's counts are snapshotted right
+        // after its own pool iteration
+        if (vk_pool_probe())
+            host_pool_l[l].assign(pool_cnt.begin(), pool_cnt.begin() + n_alive[l + 1]);
+#endif
+    }
+    ms_idx_pool += msb(tpool, now());
+    if (getenv("MAPGGML_GPU_IDX_DEBUG"))
+        fprintf(stderr, "[HOSTIDX] span=%d zdom=%d,%d,%d,%d,%d n_alive=%d,%d,%d,%d,%d\n",
+                span, zdom[0], zdom[1], zdom[2], zdom[3], zdom[4],
+                n_alive[0], n_alive[1], n_alive[2], n_alive[3], n_alive[4]);
+    return true;
+}
+
+#ifdef MAP_USE_VULKAN
+// lev14 Gap1 S1 (patch 0016): shadow verification of the device-side bins
+// (ggml_vk_refiner_bins) against the host bins block of
+// build_refiner_slots. Debug only (MAPGGML_VKBINS_DEBUG=1): upload the
+// current log-depth, run the kernel, read the device bins + {bmin,bmax}
+// back and compare element-by-element (layout: flat t, I32 — same on both
+// sides, no reinterpretation). Prints one line per refiner iteration.
+void VGGTRuntime::Pi4Impl::vk_bins_shadow(const std::vector<float>& ld) {
+    if (!vk_scratch()) return;
+    const auto t0 = std::chrono::steady_clock::now();
+    int mm[2] = {INT_MAX, INT_MIN};
+    ggml_backend_tensor_set(vkpool.ld, ld.data(), 0, (size_t)N0 * sizeof(float));
+    ggml_backend_tensor_set(vkpool.bminmax, mm, 0, 2 * sizeof(int));
+    ggml_vk_refiner_bins(be.handle, vkpool.ld, vkpool.bins, vkpool.bminmax);
+    std::vector<int> dev((size_t)N0);
+    ggml_backend_tensor_get(vkpool.bins, dev.data(), 0,
+                            (size_t)N0 * sizeof(int));
+    ggml_backend_tensor_get(vkpool.bminmax, mm, 0, 2 * sizeof(int));
+    const double ms = std::chrono::duration<double, std::milli>(
+                          std::chrono::steady_clock::now() - t0).count();
+    size_t bad = 0, first = (size_t)-1;
+    uint64_t hd = 1469598103934665603ull, hh = hd;  // FNV-1a over the I32 LE bytes
+    for (int n = 0; n < N0; n++) {
+        const uint32_t d = (uint32_t)dev[n], h = (uint32_t)bins_scratch[n];
+        for (int i = 0; i < 4; i++) {
+            hd = (hd ^ ((d >> (8 * i)) & 0xff)) * 1099511628211ull;
+            hh = (hh ^ ((h >> (8 * i)) & 0xff)) * 1099511628211ull;
+        }
+        if (d != h) {
+            bad++;
+            if (first == (size_t)-1) first = n;
+        }
+    }
+    const bool mm_ok = mm[0] == host_bmin && mm[1] == host_bmax;
+    fprintf(stderr, "[VKBINS] N0=%d %s: bins mismatch=%zu "
+            "bminmax dev={%d,%d} host={%d,%d} %s fnv dev=%016llx host=%016llx "
+            "%.3f ms (upload+kernel+readback)\n",
+            N0, (bad == 0 && mm_ok) ? "IDENTICAL" : "MISMATCH",
+            bad, mm[0], mm[1], host_bmin, host_bmax, mm_ok ? "ok" : "BAD",
+            (unsigned long long)hd, (unsigned long long)hh, ms);
+    if (bad)
+        fprintf(stderr, "[VKBINS]   first mismatch at n=%zu: dev=%d host=%d\n",
+                first, dev[first], bins_scratch[first]);
+}
+
+// lev14 Gap1 S2/S3 (patch 0017/0018): shadow verification of the device
+// 4-level pool CHAIN (bins -> ggml_vk_refiner_pool_chain) against the host
+// pool loop of build_refiner_slots + the pool member block of
+// fill_refiner_indices. Debug only (MAPGGML_VKPOOL_DEBUG=1). Prints one line
+// per refiner iteration.
+//
+// LAYOUT (iron rule #4, both sides verbatim; flat I32, no reinterpretation):
+//   device xyz[l][3*s + {0,1,2}] = {r, c, z}  <-> host slot_r/c/z[l+1][s]
+//   device cnt[l][s]                          <-> host_pool_l[l][s]
+//   device pidx[l][s*8 + k]                   <-> host ref_pidx[l][k][s]
+//   device n[l][0]                            <-> host n_alive[l + 1]
+bool VGGTRuntime::Pi4Impl::VkPoolProbe::ensure(ggml_backend_t backend, int N0, const int64_t cells[4]) {
+    if (buf) return true;
+    const int nb = (N0 + 255) / 256;
+    ctx = ggml_init({ggml_tensor_overhead() * 32, nullptr, true});
+    if (!ctx) return false;
+    auto mk = [&](int64_t ne) {
+        return ggml_new_tensor_1d(ctx, GGML_TYPE_I32, ne);
+    };
+    ld = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, N0);
+    bins = mk(N0);
+    bminmax = mk(2);
+    for (int l = 0; l < 4; l++) {
+        da[l] = mk(cells[l]);
+        xyz[l] = mk((int64_t)3 * N0);
+        cnt[l] = mk(N0);
+        pidx[l] = mk((int64_t)8 * N0);
+    }
+    n_all = mk(16);  // lev18b: n[l] below are 4-byte windows into this one
+    for (int l = 0; l < 4; l++) n[l] = mk(1);
+    bsum = mk(nb);
+    boff = mk(nb + 1);
+    flags = mk(N0);
+    pcnt = mk(N0);
+    size_t need = 0;
+    const auto add = [&](ggml_tensor* t) { need += (ggml_nbytes(t) + 255) & ~(size_t)255; };
+    for (int l = 0; l < 4; l++) { add(da[l]); add(xyz[l]); add(cnt[l]); add(pidx[l]); }
+    add(n_all);
+    add(bsum); add(boff); add(flags); add(pcnt);
+    add(ld); add(bins); add(bminmax);
+    // dedicated device buffer (no graph -> no gallocr; pitfall #16)
+    buf = ggml_backend_alloc_buffer(backend, need);
+    if (!buf) { free(); return false; }
+    char* base = (char*)ggml_backend_buffer_get_base(buf);
+    size_t off = 0;
+    const auto place = [&](ggml_tensor* t) {
+        ggml_backend_tensor_alloc(buf, t, base + off);
+        off += (ggml_nbytes(t) + 255) & ~(size_t)255;
+    };
+    for (int l = 0; l < 4; l++) { place(da[l]); place(xyz[l]); place(cnt[l]); place(pidx[l]); }
+    place(n_all);
+    // LAYOUT (iron rule #4): n_all {16} I32, flat int index i; n[l]->data ==
+    // n_all->data + 16*l bytes == int index 4*l (gapped by 3 padding ints so
+    // every n[l] is 16-byte aligned for ggml_vk_tensor_subbuffer). Same bytes
+    // the chain kernel always wrote through n[l].
+    for (int l = 0; l < 4; l++)
+        ggml_backend_tensor_alloc(buf, n[l],
+                                  (char*)n_all->data + (size_t)l * 16);
+    place(bsum); place(boff); place(flags); place(pcnt);
+    place(ld); place(bins); place(bminmax);
+    return true;
+}
+
+void VGGTRuntime::Pi4Impl::vk_pool_shadow(const std::vector<float>& ld) {
+    if (!vk_scratch()) return;
+    const auto t0 = std::chrono::steady_clock::now();
+    // fence 1: bins + {bmin, bmax} (zdom follows from the raw-bin span)
+    int mm[2] = {INT_MAX, INT_MIN};
+    ggml_backend_tensor_set(vkpool.ld, ld.data(), 0, (size_t)N0 * sizeof(float));
+    ggml_backend_tensor_set(vkpool.bminmax, mm, 0, 2 * sizeof(int));
+    ggml_vk_refiner_bins(be.handle, vkpool.ld, vkpool.bins, vkpool.bminmax);
+    ggml_backend_tensor_get(vkpool.bminmax, mm, 0, 2 * sizeof(int));
+    int zd[5];
+    {
+        const int span = mm[1] - mm[0];  // == host bmax - bmin
+        zd[0] = std::min(kRefinerZDomain, span + 1);
+        for (int l = 1; l < 5; l++) zd[l] = std::min(kRefinerZDomain, (span >> l) + 1);
+    }
+    const bool mm_ok = mm[0] == host_bmin && mm[1] == host_bmax;
+    bool zd_ok = mm_ok;
+    for (int l = 0; l < 5; l++) zd_ok = zd_ok && zd[l] == zdom[l];
+    // fence 2: the whole 4-level chain
+    ggml_vk_refiner_chain_level lv[4];
+    ggml_vk_refiner_chain_params cp;
+    vk_chain_params(cp, lv, zd);
+    if (zd_ok) ggml_vk_refiner_pool_chain(be.handle, vkpool.bins, lv, &cp);
+    int dn[4] = {-1, -1, -1, -1};
+    if (zd_ok)
+        for (int l = 0; l < 4; l++)
+            ggml_backend_tensor_get(vkpool.n[l], &dn[l], 0, sizeof(int));
+    const double ms = std::chrono::duration<double, std::milli>(
+                          std::chrono::steady_clock::now() - t0).count();
+    vkpool.ms += ms;
+
+    const auto fnv = [](const std::vector<int>& v) {
+        uint64_t h = 1469598103934665603ull;
+        for (int x : v)
+            for (int i = 0; i < 4; i++) h = (h ^ (((uint32_t)x >> (8 * i)) & 0xff)) * 1099511628211ull;
+        return h;
+    };
+    bool all_ok = zd_ok;
+    for (int l = 0; l < 4; l++) {
+        const int hn = n_alive[l + 1];
+        const int d = dn[l];
+        if (d < 0 || d > N0) {  // defensive: a corrupt total must not over-read
+            fprintf(stderr, "[VKPOOL]   L%d->%d device n=%d OUT OF RANGE\n", l, l + 1, d);
+            all_ok = false;
+            continue;
+        }
+        const int cn = std::min(d, hn);
+        std::vector<int> dxyz((size_t)3 * cn), dcnt(cn), dpidx((size_t)8 * cn);
+        if (cn > 0) {
+            ggml_backend_tensor_get(vkpool.xyz[l], dxyz.data(), 0, dxyz.size() * sizeof(int));
+            ggml_backend_tensor_get(vkpool.cnt[l], dcnt.data(), 0, dcnt.size() * sizeof(int));
+            ggml_backend_tensor_get(vkpool.pidx[l], dpidx.data(), 0, dpidx.size() * sizeof(int));
+        }
+        // host twin, interleaved exactly like the device arrays
+        std::vector<int> hxyz((size_t)3 * hn), hpidx((size_t)8 * hn);
+        for (int s = 0; s < hn; s++) {
+            hxyz[(size_t)3 * s] = slot_r[l + 1][s];
+            hxyz[(size_t)3 * s + 1] = slot_c[l + 1][s];
+            hxyz[(size_t)3 * s + 2] = slot_z[l + 1][s];
+            for (int k = 0; k < 8; k++) hpidx[(size_t)8 * s + k] = ref_pidx[l][k][s];
+        }
+        const bool cnt_ok = (int)host_pool_l[l].size() >= hn;
+        size_t bad_xyz = 0, bad_cnt = 0, bad_pidx = 0;
+        int first = -1;
+        for (int s = 0; s < cn; s++) {
+            size_t bx = 0, bc = 0, bp = 0;
+            for (int i = 0; i < 3; i++) bx += dxyz[(size_t)3 * s + i] != hxyz[(size_t)3 * s + i];
+            for (int k = 0; k < 8; k++) bp += dpidx[(size_t)8 * s + k] != hpidx[(size_t)8 * s + k];
+            bc = (cnt_ok && dcnt[s] != host_pool_l[l][s]) ? 1 : 0;
+            bad_xyz += bx; bad_cnt += bc; bad_pidx += bp;
+            if (first < 0 && (bx + bc + bp > 0)) first = s;
+        }
+        const bool ok = d == hn && bad_xyz == 0 && bad_cnt == 0 && bad_pidx == 0 && cnt_ok;
+        all_ok = all_ok && ok;
+        fprintf(stderr, "[VKPOOL]   L%d->%d n dev=%d host=%d %s: xyz_bad=%zu cnt_bad=%zu pidx_bad=%zu%s "
+                "fnv xyz dev=%016llx host=%016llx pidx dev=%016llx host=%016llx\n",
+                l, l + 1, d, hn, ok ? "IDENTICAL" : "MISMATCH", bad_xyz, bad_cnt, bad_pidx,
+                cnt_ok ? "" : " [no pool_cnt snapshot]",
+                (unsigned long long)fnv(dxyz), (unsigned long long)fnv(hxyz),
+                (unsigned long long)fnv(dpidx), (unsigned long long)fnv(hpidx));
+        if (first >= 0) {
+            const int s = first;
+            fprintf(stderr, "[VKPOOL]     first mismatch at slot=%d: xyz dev={%d,%d,%d} host={%d,%d,%d} "
+                    "cnt dev=%d host=%d pidx dev[0..2]=%d,%d,%d host=%d,%d,%d\n",
+                    s, dxyz[(size_t)3 * s], dxyz[(size_t)3 * s + 1], dxyz[(size_t)3 * s + 2],
+                    hxyz[(size_t)3 * s], hxyz[(size_t)3 * s + 1], hxyz[(size_t)3 * s + 2],
+                    dcnt[s], cnt_ok ? host_pool_l[l][s] : -1,
+                    dpidx[(size_t)8 * s], dpidx[(size_t)8 * s + 1], dpidx[(size_t)8 * s + 2],
+                    hpidx[(size_t)8 * s], hpidx[(size_t)8 * s + 1], hpidx[(size_t)8 * s + 2]);
+        }
+    }
+    fprintf(stderr, "[VKPOOL] N0=%d %s: bminmax dev={%d,%d} host={%d,%d} zdom dev=%d,%d,%d,%d,%d "
+            "host=%d,%d,%d,%d,%d chain %.3f ms (upload+bins+fence+chain+readback)\n",
+            N0, all_ok ? "IDENTICAL" : "MISMATCH", mm[0], mm[1], host_bmin, host_bmax,
+            zd[0], zd[1], zd[2], zd[3], zd[4], zdom[0], zdom[1], zdom[2], zdom[3], zdom[4], ms);
+}
+
+// lev14 Gap1 S4 (patch 0019): shadow verification of the device index FILL
+// (ggml_vk_refiner_fill) against fill_refiner_indices. Runs right after
+// vk_pool_shadow of the same iteration (it consumes that chain's tables /
+// slot coords / pcnt). Writes the production graph-B inputs, reads them back
+// and compares BYTE-for-byte with the host arrays; upload_refiner_indices
+// then rewrites the same bytes. Debug only (MAPGGML_VKFILL_DEBUG=1).
+//
+// LAYOUT (iron rule #4, both sides verbatim; flat, no reinterpretation):
+//   device b_idx[l]          <-> host ref_conv[l]    ({cap*27} I32; [0] N0*27)
+//   device b_pool_idx[l][k]  <-> host ref_pidx[l][k] ({cap} I32)
+//   device b_pool_inv[l]     <-> host ref_pinv[l]    ({cap} F32)
+//   device b_up_idx[i]       <-> host ref_up[i]      ({cap_lt} I32)
+//   device b_cond_idx        <-> host ref_cond       ({cap4} I32)
+//   device b_feat            <-> host ref_feat       ({3*N0} F32, 3*n+{0,1,2})
+void VGGTRuntime::Pi4Impl::vk_fill_shadow(const std::vector<float>& ld) {
+    if (!vkpool.pcnt || !vkpool.bins) return;
+    ggml_vk_refiner_fill_io f;
+    vk_fill_setup(f);
+    const auto t0 = std::chrono::steady_clock::now();
+    ggml_vk_refiner_fill(be.handle, &f);
+    const double ms = std::chrono::duration<double, std::milli>(
+                          std::chrono::steady_clock::now() - t0).count();
+    vkpool.ms_fill += ms;
+
+    // byte compare: read `bytes` back and memcmp against the host array
+    int n_arr = 0;
+    size_t bad = 0;
+    const auto cmp = [&](const char* what, const ggml_tensor* t, const void* host,
+                         size_t bytes, size_t host_elems, size_t need_elems) {
+        if (host_elems != need_elems) {  // defensive: never read past a host array
+            fprintf(stderr, "[VKFILL]   %s: host size %zu != %zu SKIPPED\n", what, host_elems, need_elems);
+            bad++;
+            return;
+        }
+        std::vector<unsigned char> got(bytes);
+        ggml_backend_tensor_get(t, got.data(), 0, bytes);
+        n_arr++;
+        const auto* h = (const unsigned char*)host;
+        if (memcmp(got.data(), h, bytes) != 0) {
+            size_t fi = 0;
+            while (fi < bytes && got[fi] == h[fi]) fi++;
+            fprintf(stderr, "[VKFILL]   %s MISMATCH at byte %zu (dev %02x host %02x)\n",
+                    what, fi, got[fi], h[fi]);
+            bad++;
+        }
+    };
+    // vk_conv0(): the host skips its level-0 fill, so twin it here from the
+    // same bins (identical loop to fill_refiner_indices' dense probe)
+    std::vector<int> hconv0;
+    const std::vector<int>* conv0 = &ref_conv[0];
+    if (ref_conv[0].size() != (size_t)N0 * 27) {
+        hconv0.resize((size_t)N0 * 27);
+        for (int t = 0; t < N0; t++) {
+            const int r = t / W, c = t % W, z = bins_scratch[t];
+            for (int k = 0; k < 27; k++) {
+                const int r2 = r + k / 9 - 1, c2 = c + (k / 3) % 3 - 1, z2 = z + k % 3 - 1;
+                int hit = -1;
+                if (r2 >= 0 && r2 < H && c2 >= 0 && c2 < W && z2 >= 0) {
+                    const int p2 = r2 * W + c2;
+                    if (bins_scratch[p2] == z2) hit = p2;
+                }
+                hconv0[(size_t)t * 27 + k] = hit >= 0 ? hit : N0;
+            }
+        }
+        conv0 = &hconv0;
+    }
+    cmp("conv0", b_idx[0], conv0->data(), (size_t)N0 * 27 * sizeof(int),
+        conv0->size(), (size_t)N0 * 27);
+    for (int l = 1; l < 5; l++) {
+        char nm[32];
+        snprintf(nm, sizeof nm, "conv%d", l);
+        cmp(nm, b_idx[l], ref_conv[l].data(), (size_t)gb_caps[l] * 27 * sizeof(int),
+            ref_conv[l].size(), (size_t)gb_caps[l] * 27);
+        for (int k = 0; k < 8; k++) {
+            snprintf(nm, sizeof nm, "pool%d k=%d", l, k);
+            cmp(nm, b_pool_idx[l - 1][k], ref_pidx[l - 1][k].data(),
+                (size_t)gb_caps[l] * sizeof(int), ref_pidx[l - 1][k].size(), (size_t)gb_caps[l]);
+        }
+        snprintf(nm, sizeof nm, "pinv%d", l);
+        cmp(nm, b_pool_inv[l - 1], ref_pinv[l - 1].data(), (size_t)gb_caps[l] * sizeof(float),
+            ref_pinv[l - 1].size(), (size_t)gb_caps[l]);
+    }
+    for (int i = 0; i < 4; i++) {
+        char nm[32];
+        snprintf(nm, sizeof nm, "up%d", i);
+        cmp(nm, b_up_idx[i], ref_up[i].data(), (size_t)gb_caps[3 - i] * sizeof(int),
+            ref_up[i].size(), (size_t)gb_caps[3 - i]);
+    }
+    cmp("cond", b_cond_idx, ref_cond.data(), (size_t)gb_caps[4] * sizeof(int),
+        ref_cond.size(), (size_t)gb_caps[4]);
+    cmp("feat", b_feat, ref_feat.data(), (size_t)3 * N0 * sizeof(float),
+        ref_feat.size(), (size_t)3 * N0);
+    fprintf(stderr, "[VKFILL] %s: %d arrays (%d mismatched) fill %.3f ms\n",
+            bad == 0 ? "IDENTICAL" : "MISMATCH", n_arr, (int)bad, ms);
+}
+
+// lev14 Gap1 S5: shared helpers of the shadow probes and the production
+// device index path.
+//
+// vk_scratch: tables at the hard cap Rh[l]*Rw[l]*1024 (addressed prefix =
+// zdom[l]) plus the bins inputs, allocated ONCE. False on allocation
+// failure (latched: vk_idx_enabled() then stays on the host path).
+bool VGGTRuntime::Pi4Impl::vk_scratch() {
+    int64_t cells[4];
+    for (int l = 1; l < 5; l++)
+        cells[l - 1] = (int64_t)Rh[l] * Rw[l] * kRefinerZDomain;
+    if (vkpool.ensure(be.handle, N0, cells)) return true;
+    vkpool.failed = true;
+    static bool warned = false;
+    if (!warned)
+        fprintf(stderr, "[VKIDX] device buffer alloc failed (%lld cells L1) - device index path off\n",
+                (long long)cells[0]);
+    warned = true;
+    return false;
+}
+
+// Chain parameters of the current state. sentinel[l] must be the PARENT
+// level's "no member" index == gb_caps[l] at FILL time (the gathered
+// activation's zero row); the caller restamps the chain after a capacity
+// change (see run).
+void VGGTRuntime::Pi4Impl::vk_chain_params(
+        ggml_vk_refiner_chain_params& cp, ggml_vk_refiner_chain_level (&lv)[4],
+        const int zd[5]) {
+    cp = ggml_vk_refiner_chain_params{};
+    cp.N0 = N0;
+    cp.H = Hl[0];
+    cp.W = Wl[0];
+    for (int l = 0; l < 5; l++) {
+        cp.Hl[l] = Hl[l];
+        cp.Wl[l] = Wl[l];
+        cp.Rh[l] = Rh[l];
+        cp.Rw[l] = Rw[l];
+        cp.zdom[l] = zd[l];
+    }
+    for (int l = 0; l < 4; l++) {
+        // before the very first graph-B build gb_caps is still the -1 init:
+        // the pre-rebuild chain stamps a positive placeholder, which the
+        // post-rebuild restamp rewrites (the chain asserts sentinel > 0)
+        cp.sentinel[l] = std::max(gb_caps[l], 1);
+        lv[l] = {vkpool.da[l], vkpool.xyz[l], vkpool.cnt[l], vkpool.pidx[l], vkpool.n[l]};
+    }
+    cp.bsum = vkpool.bsum;
+    cp.boff = vkpool.boff;
+    cp.flags = vkpool.flags;
+    cp.pcnt = vkpool.pcnt;
+}
+
+// ggml_vk_refiner_fill arguments of the current state (graph-B index inputs
+// sized to the finalized gb_caps; the chain tables of this iteration).
+void VGGTRuntime::Pi4Impl::vk_fill_setup(ggml_vk_refiner_fill_io& f) {
+    f = ggml_vk_refiner_fill_io{};
+    f.bins = vkpool.bins;
+    f.pcnt = vkpool.pcnt;
+    f.rays = a_rays_ld;  // {W, H, 3} planes x | y | log-depth (plane 2 unused)
+    f.ld = dg_on ? g_ld : vkpool.ld;   // this iteration's log-depth (lev20: g_ld on device)
+    f.out_cond = b_cond_idx;
+    f.out_feat = b_feat;
+    f.N0 = N0;
+    f.H = Hl[0];
+    f.W = Wl[0];
+    f.Wp = Wp;
+    f.n_alive[0] = N0;
+    for (int l = 0; l < 5; l++) {
+        f.Hl[l] = Hl[l];
+        f.Wl[l] = Wl[l];
+        f.Rw[l] = Rw[l];
+        f.zdom[l] = zdom[l];
+        f.cap[l] = gb_caps[l];
+        f.out_conv[l] = b_idx[l];
+        if (l > 0) {
+            f.n_alive[l] = n_alive[l];
+            f.out_pinv[l - 1] = b_pool_inv[l - 1];
+            for (int k = 0; k < 8; k++) f.out_pool[l - 1][k] = b_pool_idx[l - 1][k];
+        }
+    }
+    for (int l = 0; l < 4; l++) {
+        f.lv[l] = {vkpool.da[l], vkpool.xyz[l], vkpool.cnt[l], vkpool.pidx[l], vkpool.n[l]};
+        f.out_up[l] = b_up_idx[l];
+    }
+}
+
+// lev14 Gap1 S5 PRODUCTION slots phase (mirrors gpu_refiner_slots' control
+// flow on CUDA): the host builds no index at all; it receives two small
+// readbacks per iteration — {bmin, bmax} (zdom follows from the raw-bin
+// span, the host formula verbatim) and 4 x n_alive (capacity decision).
+// Indices are bit-identical to the host path (S1-S4 shadow evidence), so
+// the model output is unchanged. False = device path unusable (alloc
+// failure or a corrupt reduction); the caller falls back to the host path.
+bool VGGTRuntime::Pi4Impl::vk_refiner_bins(const std::vector<float>& ld) {
+    const auto t0 = std::chrono::steady_clock::now();
+    int mm[2] = {INT_MAX, INT_MIN};
+    // lev20: with the device glue the live log-depth IS g_ld (graph A/B
+    // write it); the upload below is the host-loop path only
+    ggml_tensor* ldt = dg_on ? g_ld : vkpool.ld;
+    if (!dg_on)
+        ggml_backend_tensor_set(vkpool.ld, ld.data(), 0, (size_t)N0 * sizeof(float));
+    if (vk_fuse()) {
+        // lev21: reducer init + bins + {bmin, bmax} readback, ONE submit
+        ggml_vk_refiner_bins_fused(be.handle, ldt, vkpool.bins, vkpool.bminmax, mm);
+    } else {
+        ggml_backend_tensor_set(vkpool.bminmax, mm, 0, 2 * sizeof(int));
+        ggml_vk_refiner_bins(be.handle, ldt, vkpool.bins, vkpool.bminmax);
+        ggml_backend_tensor_get(vkpool.bminmax, mm, 0, 2 * sizeof(int));
+    }
+    ms_idx_bins += std::chrono::duration<double, std::milli>(
+                       std::chrono::steady_clock::now() - t0).count();
+    // every pixel yields a bin, so an untouched reducer means a broken
+    // submit; refuse rather than size the z domain from garbage
+    if (mm[0] == INT_MAX || mm[1] == INT_MIN) return false;
+    const int span = mm[1] - mm[0];
+    host_bmin = mm[0];
+    host_bmax = mm[1];
+    zdom[0] = std::min(kRefinerZDomain, span + 1);
+    for (int l = 1; l < 5; l++) zdom[l] = std::min(kRefinerZDomain, (span >> l) + 1);
+    return true;
+}
+
+bool VGGTRuntime::Pi4Impl::vk_refiner_chain() {
+    const auto t0 = std::chrono::steady_clock::now();
+    ggml_vk_refiner_chain_level lv[4];
+    ggml_vk_refiner_chain_params cp;
+    vk_chain_params(cp, lv, zdom);
+    // lev18b: one readback of n_all {16} (n[l] at int index 4*l) instead of
+    // four; identical bytes to the previous per-level gets
+    int nbuf[16];
+    if (vk_fuse()) {
+        // lev21: the chain's fence doubles as the readback's
+        ggml_vk_refiner_pool_chain_fused(be.handle, vkpool.bins, lv, &cp,
+                                        vkpool.n_all, nbuf, sizeof(nbuf));
+    } else {
+        ggml_vk_refiner_pool_chain(be.handle, vkpool.bins, lv, &cp);
+        ggml_backend_tensor_get(vkpool.n_all, nbuf, 0, sizeof(nbuf));
+    }
+    int dn[4];
+    for (int l = 0; l < 4; l++) dn[l] = nbuf[4 * l];
+    ms_idx_pool += std::chrono::duration<double, std::milli>(
+                       std::chrono::steady_clock::now() - t0).count();
+    // level l+1 has at most ceil(Hl/2)*ceil(Wl/2) <= N0 slots
+    for (int l = 0; l < 4; l++) {
+        if (dn[l] < 0 || dn[l] > N0) {
+            fprintf(stderr, "[VKIDX] L%d->%d device n=%d OUT OF RANGE\n", l, l + 1, dn[l]);
+            return false;
+        }
+    }
+    n_alive[0] = N0;
+    for (int l = 0; l < 4; l++) n_alive[l + 1] = dn[l];
+    return true;
+}
+
+bool VGGTRuntime::Pi4Impl::vk_refiner_slots(const std::vector<float>& ld) {
+    if (!vk_scratch()) return false;
+    if (!vk_refiner_bins(ld)) return false;
+    return vk_refiner_chain();
+}
+
+// S5 PRODUCTION fill phase: one submit writes every graph-B index input on
+// device (conv x5 / pool x8 / pinv / up / cond / feat); no upload follows.
+// ggml_vk_refiner_fill fences before returning, so the writes are visible
+// to the graph compute that follows.
+void VGGTRuntime::Pi4Impl::vk_refiner_fill() {
+    const auto t0 = std::chrono::steady_clock::now();
+    ggml_vk_refiner_fill_io f;
+    vk_fill_setup(f);
+    ggml_vk_refiner_fill(be.handle, &f);
+    ms_vk_fill += std::chrono::duration<double, std::milli>(
+                      std::chrono::steady_clock::now() - t0).count();
+}
+#endif  // MAP_USE_VULKAN
+
+#ifdef MAP_USE_CUDA
+// lev6 device scratch: allocated once at the hard cap (N0 slots, Hl*Wl*1024
+// cells). The addressed prefix shrinks with zdom; only that prefix is cleared
+// per iteration (gen-stamp-free: da_slot is memset to -1 each build).
+void VGGTRuntime::Pi4Impl::GpuIdxScratch::ensure(
+        int N0, const int Hl[5], const int Wl[5]) {
+    if (alloc) return;
+    cudaMalloc(&ld, (size_t)N0 * sizeof(float));
+    cudaMalloc(&rx, (size_t)N0 * sizeof(float));
+    cudaMalloc(&ry, (size_t)N0 * sizeof(float));
+    cudaMalloc(&bins, (size_t)N0 * sizeof(int));
+    cudaMalloc(&pool_cnt, (size_t)N0 * sizeof(int));
+    cudaMalloc(&n_alive, 5 * sizeof(int));
+    cudaMalloc(&bminmax, 2 * sizeof(int));
+    for (int l = 0; l < 5; l++) {
+        cudaMalloc(&slot_r[l], (size_t)N0 * sizeof(int));
+        cudaMalloc(&slot_c[l], (size_t)N0 * sizeof(int));
+        cudaMalloc(&slot_z[l], (size_t)N0 * sizeof(int));
+    }
+    for (int l = 0; l < 4; l++) {
+        const size_t cells = (size_t)Hl[l + 1] * Wl[l + 1] * kRefinerZDomain;
+        cudaMalloc(&da_slot[l], cells * sizeof(int));
+        cudaMalloc(&ft[l], (size_t)N0 * sizeof(int));
+        cudaMalloc(&ft_keys[l], (size_t)N0 * sizeof(int));
+        cudaMalloc(&ft_vals[l], (size_t)N0 * sizeof(int));
+    }
+    cudaMalloc(&ft_count, 4 * sizeof(int));
+    alloc = true;
+}
+
+void VGGTRuntime::Pi4Impl::GpuIdxScratch::release() {
+    if (!alloc) return;
+    cudaFree(ld); cudaFree(rx); cudaFree(ry); cudaFree(bins);
+    cudaFree(pool_cnt);
+    cudaFree(n_alive); cudaFree(bminmax);
+    for (int l = 0; l < 5; l++) {
+        cudaFree(slot_r[l]); cudaFree(slot_c[l]); cudaFree(slot_z[l]);
+    }
+    for (int l = 0; l < 4; l++) {
+        cudaFree(da_slot[l]);
+        cudaFree(ft[l]); cudaFree(ft_keys[l]); cudaFree(ft_vals[l]);
+    }
+    cudaFree(ft_count);
+    if (cub_temp) cudaFree(cub_temp);
+    cub_temp = nullptr; cub_temp_bytes = 0;
+    xy_valid = false;
+    alloc = false;
+}
+
+// Fill the stable scratch/dims fields of a params struct (zdom/caps/out are
+// set by the caller per phase).
+bool VGGTRuntime::Pi4Impl::gpu_refiner_slots(
+        const std::vector<float>& ld, const std::vector<float>& rx,
+        const std::vector<float>& ry) {
+    gidx.ensure(N0, Hl, Wl);
+    void* stream = ggml_cuda_refiner_stream(be.handle);
+    cudaStream_t s = (cudaStream_t)stream;
+    const auto tup0 = std::chrono::steady_clock::now();
+    // lev19: rx/ry are per-VIEW constants (only ld accumulates the refiner
+    // residual across a view's iterations), so they upload once per view,
+    // not once per iteration: 3 MB -> 1 MB on 4 of the 6 iterations.
+    // (A pinned host staging buffer was measured first and REVERTED: the
+    // pageable cudaMemcpyAsync costs 0.33-0.65 ms per 3 MB, the pinned one
+    // 0.39-0.48 ms -- the extra 3 MB host memcpy eats the staging gain.)
+    // MAPGGML_NO_XYCACHE=1 restores the per-iteration upload (A/B ctrl).
+    static const bool xy_cache = getenv("MAPGGML_NO_XYCACHE") == nullptr;
+    // lev20: with the device glue nothing uploads — the kernels read g_ld
+    // and graph A's ray planes in place (addresses fixed for the runtime)
+    if (!dg_on && !(xy_cache && gidx.xy_valid)) {
+        cudaMemcpyAsync(gidx.rx, rx.data(), (size_t)N0 * sizeof(float),
+                        cudaMemcpyHostToDevice, s);
+        cudaMemcpyAsync(gidx.ry, ry.data(), (size_t)N0 * sizeof(float),
+                        cudaMemcpyHostToDevice, s);
+        gidx.xy_valid = true;
+    }
+    if (!dg_on)
+        cudaMemcpyAsync(gidx.ld, ld.data(), (size_t)N0 * sizeof(float),
+                        cudaMemcpyHostToDevice, s);
+    const double ms_up = std::chrono::duration<double, std::milli>(
+        std::chrono::steady_clock::now() - tup0).count();
+    ggml_cuda_refiner_idx p{};
+    p.H = H; p.W = W; p.N0 = N0; p.Wp = Wl[4];
+    for (int l = 0; l < 5; l++) { p.Hl[l] = Hl[l]; p.Wl[l] = Wl[l]; }
+    if (dg_on) {   // lev20: kernels read the live tensors in place
+        p.ld = (const float*)g_ld->data;
+        p.rx = (const float*)a_rays_ld->data;
+        p.ry = (const float*)a_rays_ld->data + N0;
+    } else {
+        p.ld = gidx.ld; p.rx = gidx.rx; p.ry = gidx.ry;
+    }
+    p.bins = gidx.bins;
+    for (int l = 0; l < 5; l++) {
+        p.slot_r[l] = gidx.slot_r[l];
+        p.slot_c[l] = gidx.slot_c[l];
+        p.slot_z[l] = gidx.slot_z[l];
+    }
+    p.pool_cnt = gidx.pool_cnt;
+    p.n_alive = gidx.n_alive;
+    p.bminmax = gidx.bminmax;
+    for (int l = 0; l < 4; l++) {
+        p.da_slot[l] = gidx.da_slot[l];
+        p.ft[l] = gidx.ft[l];
+        p.ft_keys[l] = gidx.ft_keys[l];
+        p.ft_vals[l] = gidx.ft_vals[l];
+    }
+    p.ft_count = gidx.ft_count;
+    // raw bins + {bmin,bmax} reduction (init the reducers first)
+    int mm[2] = {INT_MAX, INT_MIN};
+    cudaMemcpyAsync(gidx.bminmax, mm, 2 * sizeof(int),
+                    cudaMemcpyHostToDevice, s);
+    ggml_cuda_refiner_bins_raw(&p, stream);
+    cudaStreamSynchronize(s);
+    int bminmax[2];
+    cudaMemcpy(bminmax, gidx.bminmax, 2 * sizeof(int), cudaMemcpyDeviceToHost);
+    const int span = bminmax[1] - bminmax[0];
+    zdom[0] = std::min(kRefinerZDomain, span + 1);
+    for (int l = 1; l < 5; l++) {
+        zdom[l] = std::min(kRefinerZDomain, (span >> l) + 1);
+        p.zdom[l] = zdom[l];
+    }
+    p.zdom[0] = zdom[0];
+    ggml_cuda_refiner_bins_sub(&p, stream);
+    // clear the addressed da_slot prefix to -1 (claim-phase da_min empty
+    // marker; memset is BYTE-wise: 0xFF = -1. 0x7F would give 0x7F7F7F7F,
+    // NOT INT_MAX — the claim's empty check silently never fired), the
+    // shared pool_cnt and the per-level claimed counts
+    for (int l = 0; l < 4; l++) {
+        const size_t cells = (size_t)Hl[l + 1] * Wl[l + 1] * zdom[l + 1];
+        cudaMemsetAsync(gidx.da_slot[l], 0xFF, cells * sizeof(int), s);
+    }
+    cudaMemsetAsync(gidx.pool_cnt, 0, (size_t)N0 * sizeof(int), s);
+    cudaMemsetAsync(gidx.ft_count, 0, 4 * sizeof(int), s);
+    // deterministic first-touch pool, one level at a time (the host reads
+    // each level's claimed count to size the next level's parent grid)
+    n_alive[0] = N0;
+    for (int l = 0; l < 4; l++) {
+        p.cub_temp = gidx.cub_temp;
+        p.cub_temp_bytes = gidx.cub_temp_bytes;
+        ggml_cuda_refiner_pool_level(&p, l, n_alive[l], stream);
+        cudaStreamSynchronize(s);
+        // the launcher may have grown the CUB temp storage: persist it
+        gidx.cub_temp = p.cub_temp;
+        gidx.cub_temp_bytes = p.cub_temp_bytes;
+        cudaMemcpy(&n_alive[l + 1], gidx.ft_count + l, sizeof(int),
+                   cudaMemcpyDeviceToHost);
+    }
+    // the fill phase reads n_alive on device for the sentinel tails
+    cudaMemcpyAsync(gidx.n_alive, n_alive, 5 * sizeof(int),
+                    cudaMemcpyHostToDevice, s);
+    if (getenv("MAPGGML_GPU_IDX_DEBUG"))
+        fprintf(stderr, "[GPUIDX] up=%.3fms span=%d zdom=%d,%d,%d,%d,%d n_alive=%d,%d,%d,%d,%d\n",
+                ms_up, span, zdom[0], zdom[1], zdom[2], zdom[3], zdom[4],
+                n_alive[0], n_alive[1], n_alive[2], n_alive[3], n_alive[4]);
+    return true;
+}
+
+void VGGTRuntime::Pi4Impl::gpu_refiner_fill() {
+    void* stream = ggml_cuda_refiner_stream(be.handle);
+    ggml_cuda_refiner_idx p{};
+    p.H = H; p.W = W; p.N0 = N0; p.Wp = Wl[4];
+    for (int l = 0; l < 5; l++) {
+        p.Hl[l] = Hl[l]; p.Wl[l] = Wl[l];
+        p.zdom[l] = zdom[l]; p.caps[l] = gb_caps[l];
+    }
+    if (dg_on) {   // lev20: same device-resident geometry as the slots phase
+        p.ld = (const float*)g_ld->data;
+        p.rx = (const float*)a_rays_ld->data;
+        p.ry = (const float*)a_rays_ld->data + N0;
+    } else {
+        p.ld = gidx.ld; p.rx = gidx.rx; p.ry = gidx.ry;
+    }
+    p.bins = gidx.bins;
+    for (int l = 0; l < 5; l++) {
+        p.slot_r[l] = gidx.slot_r[l];
+        p.slot_c[l] = gidx.slot_c[l];
+        p.slot_z[l] = gidx.slot_z[l];
+    }
+    p.pool_cnt = gidx.pool_cnt;
+    p.n_alive = gidx.n_alive;
+    p.bminmax = gidx.bminmax;
+    for (int l = 0; l < 4; l++) p.da_slot[l] = gidx.da_slot[l];
+    for (int l = 0; l < 5; l++) p.out_conv[l] = (int*)b_idx[l]->data;
+    for (int l = 0; l < 4; l++) {
+        for (int k = 0; k < 8; k++)
+            p.out_pool[l][k] = (int*)b_pool_idx[l][k]->data;
+        p.out_pinv[l] = (float*)b_pool_inv[l]->data;
+        p.out_up[l] = (int*)b_up_idx[l]->data;
+    }
+    p.out_cond = (int*)b_cond_idx->data;
+    p.out_feat = (float*)b_feat->data;
+    ggml_cuda_refiner_fill(&p, stream);
+    // sync before graph compute: guarantee the index writes are visible
+    // (mirrors the host upload path's tail sync; cheap vs the host fill).
+    cudaStreamSynchronize((cudaStream_t)stream);
+}
+#endif  // MAP_USE_CUDA
+
+// Host phase 2: fill the index/feature buffers against the finalized
+// capacities (gb_caps): 27 submanifold-conv neighbor indices per level,
+// 8 pool member indices + 1/count per pooled slot, parent indices for the
+// nearest upsample, the bottleneck condition gather, and the (rays,
+// log_depth) feature matrix. Missing neighbors use the sentinel zero row
+// at index gb_caps[l] of the gathered level.
+bool VGGTRuntime::Pi4Impl::fill_refiner_indices(
+    const std::vector<float>& log_depth, const std::vector<float>& rays_x,
+    const std::vector<float>& rays_y) {
+    const auto now = []() { return std::chrono::steady_clock::now(); };
+    const auto msb = [](std::chrono::steady_clock::time_point a,
+                        std::chrono::steady_clock::time_point b) {
+        return std::chrono::duration<double, std::milli>(b - a).count();
+    };
+    const auto tp = now();
+    for (int l = 0; l < 4; l++) {
+        // pool member indices (8 members per output slot) + 1/count.
+        // Buffers are sized to CAPACITY and sentinel-padded up front so the
+        // upload is a single tensor_set (the parallel loop overwrites only
+        // the real prefix; padding keeps addressing the zero row).
+        const size_t capc = (size_t)gb_caps[l + 1];
+        const int na = n_alive[l + 1];
+        // sentinel-fill only the padding tail [n_alive, capacity): the real
+        // prefix is fully overwritten by the parallel loop below. n_alive
+        // is NOT monotone within a frame (measured: it can grow again), so
+        // the whole tail is refilled every iteration — still ~10x cheaper
+        // than assign() over the full capacity.
+        for (int k = 0; k < 8; k++) {
+            ref_pidx[l][k].resize(capc);
+            std::fill(ref_pidx[l][k].begin() + na, ref_pidx[l][k].end(),
+                      gb_caps[l]);
+        }
+        ref_pinv[l].resize(capc);
+        std::fill(ref_pinv[l].begin() + na, ref_pinv[l].end(), 0.0f);
+#pragma omp parallel for schedule(static)
+        for (int t = 0; t < n_alive[l + 1]; t++) {
+            const int r = slot_r[l + 1][t], c = slot_c[l + 1][t],
+                      z = slot_z[l + 1][t];
+            for (int k = 0; k < 8; k++) {
+                const int nr = r * 2 + ((k >> 2) & 1);
+                const int nc = c * 2 + ((k >> 1) & 1);
+                const int nz = z * 2 + (k & 1);
+                const int hit = find_slot(l, nr, nc, nz);
+                // sentinel = the zero row at index gb_caps[l] (NOT n_alive:
+                // with fixed capacity, n_alive addresses a padding slot whose
+                // features are bias-propagated garbage, not zeros)
+                ref_pidx[l][k][t] =
+                    hit >= 0 ? hit : gb_caps[l];
+            }
+            ref_pinv[l][t] = 1.0f / (float)pool_cnt[t];
+        }
+    }
+    ms_fill_pool += msb(tp, now());
+    const auto tc0 = now();
+
+    // submanifold conv neighbor indices per level, slot-major im2col order
+    // [t*27 + k] so a single get_rows yields the {27*C, cap} im2col matrix.
+    // Level 0 is the dense pixel grid: slot t = pixel (r,c) at z=bins[t],
+    // so a neighbor (r+k0,c+k1,z+k2) exists iff in-bounds and the target
+    // pixel's bin equals z+k2 — a direct array probe, no hashmap. This
+    // removes ~N0*27 hash lookups per iteration (the host-index bottleneck).
+    // vk_conv0: the SAME probe runs on device (patch 0014) — skip the host
+    // fill; slot_z[0] (its only input) is still produced by the slots phase.
+    if (!vk_conv0()) {
+        // dense level 0: the parallel loop writes EVERY element, so resize
+        // (no sentinel pre-fill needed; capacity == N0 is constant)
+        ref_conv[0].resize((size_t)N0 * 27);
+#pragma omp parallel for schedule(static)
+        for (int t = 0; t < N0; t++) {
+            const int r = t / W, c = t % W, z = slot_z[0][t];
+            for (int k = 0; k < 27; k++) {
+                const int k0 = k / 9 - 1, k1 = (k / 3) % 3 - 1, k2 = k % 3 - 1;
+                const int r2 = r + k0, c2 = c + k1, z2 = z + k2;
+                int hit = -1;
+                if (r2 >= 0 && r2 < H && c2 >= 0 && c2 < W && z2 >= 0) {
+                    const int p2 = r2 * W + c2;
+                    if (slot_z[0][p2] == z2) hit = p2;
+                }
+                ref_conv[0][(size_t)t * 27 + k] = hit >= 0 ? hit : N0;
+            }
+        }
+    }
+    ms_fill_conv0 += msb(tc0, now());
+    const auto tcp = now();
+    // pooled levels 1-4: arbitrary bucket structure -> hashmap lookup
+    for (int l = 1; l < 5; l++) {
+        const size_t capc = (size_t)gb_caps[l] * 27;
+        ref_conv[l].resize(capc);
+        std::fill(ref_conv[l].begin() + (size_t)n_alive[l] * 27,
+                  ref_conv[l].end(), gb_caps[l]);
+#pragma omp parallel for schedule(static)
+        for (int t = 0; t < n_alive[l]; t++) {
+            for (int k = 0; k < 27; k++) {
+                const int k0 = k / 9 - 1, k1 = (k / 3) % 3 - 1, k2 = k % 3 - 1;
+                const int hit = find_slot(l, slot_r[l][t] + k0,
+                                          slot_c[l][t] + k1,
+                                          slot_z[l][t] + k2);
+                ref_conv[l][(size_t)t * 27 + k] = hit >= 0 ? hit : gb_caps[l];
+            }
+        }
+    }
+    ms_fill_convp += msb(tcp, now());
+    const auto tu = now();
+
+    // nearest upsample: each skip-coordinate slot copies its parent
+    for (int i = 0; i < 4; i++) {
+        const int lt = 3 - i, ls = lt + 1;
+        const size_t capc = (size_t)gb_caps[lt];
+        ref_up[i].resize(capc);
+        std::fill(ref_up[i].begin() + n_alive[lt], ref_up[i].end(),
+                  gb_caps[ls]);
+#pragma omp parallel for schedule(static)
+        for (int t = 0; t < n_alive[lt]; t++) {
+            const int hit = find_slot(ls, slot_r[lt][t] >> 1,
+                                      slot_c[lt][t] >> 1, slot_z[lt][t] >> 1);
+            ref_up[i][t] = hit >= 0 ? hit : gb_caps[ls];
+        }
+    }
+    ms_fill_up += msb(tu, now());
+    const auto tf = now();
+
+    // bottleneck condition gather: (row4, col4) addresses the (Hp, Wp) grid
+    ref_cond.resize((size_t)gb_caps[4]);
+    std::fill(ref_cond.begin() + n_alive[4], ref_cond.end(), 0);
+    for (int t = 0; t < n_alive[4]; t++)
+        ref_cond[t] = slot_c[4][t] + Wp * slot_r[4][t];
+
+    // feature matrix {3, N0} in ne0-fast layout: per-pixel interleaved
+    // [rays_x, rays_y, log_depth] (a channel-major upload would scramble
+    // every slot's feature vector — ggml reads ne0 fastest)
+    ref_feat.resize((size_t)3 * N0);
+    for (int n = 0; n < N0; n++) {
+        ref_feat[(size_t)3 * n + 0] = rays_x[n];
+        ref_feat[(size_t)3 * n + 1] = rays_y[n];
+        ref_feat[(size_t)3 * n + 2] = log_depth[n];
+    }
+#ifdef MAP_CUDA_HOSTPIN
+    // page-lock the upload sources (28 MB conv0 + 3 MB feat + the pooled
+    // index buffers per iteration); registration follows reallocation and
+    // is a no-op once the vectors stabilize at capacity
+    pin_conv0.pin(ref_conv[0].data(), ref_conv[0].size() * sizeof(int));
+    pin_feat.pin(ref_feat.data(), ref_feat.size() * sizeof(float));
+    for (int l = 0; l < 4; l++) {
+        for (int k = 0; k < 8; k++)
+            pin_pidx[l][k].pin(ref_pidx[l][k].data(),
+                               ref_pidx[l][k].size() * sizeof(int));
+        pin_pinv[l].pin(ref_pinv[l].data(), ref_pinv[l].size() * sizeof(float));
+        pin_convp[l].pin(ref_conv[l + 1].data(),
+                         ref_conv[l + 1].size() * sizeof(int));
+        pin_up[l].pin(ref_up[l].data(), ref_up[l].size() * sizeof(int));
+    }
+    pin_cond.pin(ref_cond.data(), ref_cond.size() * sizeof(int));
+#endif
+    ms_fill_feat += msb(tf, now());
+    return true;
+}
+
+// b_cond transpose+upload, split out of upload_refiner_indices: the
+// condition is identical across the 3 iterations of a frame, so run() calls
+// this only at iter 0 or after a graph-B rebuild.
+void VGGTRuntime::Pi4Impl::upload_cond() {
+    const auto now = []() { return std::chrono::steady_clock::now(); };
+    const auto tuc = now();
+    // condition {512, Hp*Wp} in ne0-fast slot-major layout: row t of the
+    // (Hp, Wp) grid carries its 512 channels contiguously (a channel-major
+    // upload would scramble the gather — see ref_feat for the same trap)
+    {
+        std::vector<float> c2((size_t)512 * Hp * Wp);
+        for (int r = 0; r < Hp; r++)
+            for (int cc = 0; cc < Wp; cc++) {
+                const size_t t = (size_t)r * Wp + cc;
+                for (int ch = 0; ch < 512; ch++)
+                    c2[t * 512 + ch] =
+                        host_cond[(size_t)ch * Hp * Wp + t];
+            }
+        ggml_backend_tensor_set(b_cond, c2.data(), 0,
+                                (size_t)512 * Hp * Wp * sizeof(float));
+    }
+    ms_up_cond += std::chrono::duration<double, std::milli>(now() - tuc).count();
+}
+
+// Copy the host index buffers into graph B's input tensors (called after
+// build_graph_b has sized those tensors to n_alive). The host buffers are
+// pre-padded to capacity by fill_refiner_indices, so each input is ONE
+// copy. CUDA: the generic tensor_set path syncs after EVERY copy (45
+// cudaMemcpyAsync+streamSynchronize round trips per iteration); all ggml
+// CUDA buffer ops run on cudaStreamPerThread, so batch the copies async
+// and sync ONCE at the tail — the sync still completes before run() launches
+// graph compute on the backend's main stream (same ordering guarantee as
+// the per-set syncs). MAPGGML_SYNC_UPLOAD=1 restores the legacy path (A/B).
+void VGGTRuntime::Pi4Impl::upload_refiner_indices() {
+#ifdef MAP_USE_CUDA
+    static const bool sync_upload = getenv("MAPGGML_SYNC_UPLOAD") != nullptr;
+    if (be.name.rfind("CUDA", 0) == 0 && !sync_upload) {
+        auto aset = [](ggml_tensor* t, const void* data, size_t bytes) {
+            cudaMemcpyAsync(t->data, data, bytes, cudaMemcpyHostToDevice,
+                            cudaStreamPerThread);
+        };
+        for (int l = 0; l < 4; l++) {
+            const size_t capc = (size_t)gb_caps[l + 1];
+            for (int k = 0; k < 8; k++)
+                aset(b_pool_idx[l][k], ref_pidx[l][k].data(),
+                     capc * sizeof(int));
+            aset(b_pool_inv[l], ref_pinv[l].data(), capc * sizeof(float));
+        }
+        for (int l = 0; l < 5; l++) {
+            const size_t capc = (l == 0 ? (size_t)N0 : (size_t)gb_caps[l]);
+            aset(b_idx[l], ref_conv[l].data(), capc * 27 * sizeof(int));
+        }
+        for (int i = 0; i < 4; i++) {
+            const int lt = 3 - i;
+            aset(b_up_idx[i], ref_up[i].data(),
+                 (size_t)gb_caps[lt] * sizeof(int));
+        }
+        aset(b_cond_idx, ref_cond.data(), (size_t)gb_caps[4] * sizeof(int));
+        aset(b_feat, ref_feat.data(), (size_t)3 * N0 * sizeof(float));
+        cudaStreamSynchronize(cudaStreamPerThread);
+        return;
+    }
+#endif
+    for (int l = 0; l < 4; l++) {
+        const size_t capc = (size_t)gb_caps[l + 1];
+        for (int k = 0; k < 8; k++)
+            ggml_backend_tensor_set(b_pool_idx[l][k], ref_pidx[l][k].data(),
+                                    0, capc * sizeof(int));
+        ggml_backend_tensor_set(b_pool_inv[l], ref_pinv[l].data(), 0,
+                                capc * sizeof(float));
+    }
+    for (int l = 0; l < 5; l++) {
+#ifdef MAP_USE_VULKAN
+        if (l == 0 && vk_conv0()) {
+            // lev13 vk-4: 1 MB z-bin upload + device kernel replaces the
+            // 28 MB conv0 index upload (bit-identical integer probe)
+            ggml_backend_tensor_set(b_zbin0, slot_z[0].data(), 0,
+                                    (size_t)N0 * sizeof(int));
+            ggml_vk_refiner_conv0(be.handle, b_zbin0, b_idx[0], H, W);
+            continue;
+        }
+#endif
+        const size_t capc = (l == 0 ? (size_t)N0 : (size_t)gb_caps[l]);
+        ggml_backend_tensor_set(b_idx[l], ref_conv[l].data(), 0,
+                                capc * 27 * sizeof(int));
+    }
+    for (int i = 0; i < 4; i++) {
+        const int lt = 3 - i;
+        ggml_backend_tensor_set(b_up_idx[i], ref_up[i].data(), 0,
+                                (size_t)gb_caps[lt] * sizeof(int));
+    }
+    ggml_backend_tensor_set(b_cond_idx, ref_cond.data(), 0,
+                            (size_t)gb_caps[4] * sizeof(int));
+    ggml_backend_tensor_set(b_feat, ref_feat.data(), 0,
+                            (size_t)3 * N0 * sizeof(float));
+}
+
+// -----------------------------------------------------------------
+// Pi4 tracking (phase 2). Layout contract (iron rule #4): flat token
+// matrices are {C, N} ne0-fast with N = S*h2*w2 frame-major (n = p + Npix*s,
+// p = y*w2+x) == numpy (S, h2, w2, C) bytes; conv-layout tensors are the
+// usual {W, H, C, N} == numpy (N, H, W, C). The warp is a 4-corner bilinear
+// gather: host computes row indices + weights from the current flow, the
+// graph does get_rows + weighted sum (no grid_sample op needed; sentinel
+// row N implements grid_sample's ZERO padding). align_corners=True cancels
+// warp()'s 2/(w-1) grid normalization, so sample coords are (x+fx, y+fy).
+
+ggml_tensor* VGGTRuntime::Pi4Impl::rgb_residual(ggml_context* ctx,
+                                                ggml_tensor* x,
+                                                const std::string& p,
+                                                int k, int stride) {
+    // official RGBResidual: GELU -> conv(k, stride, pad k//2 ZERO) -> GELU
+    // -> conv3(pad 1) + skip (1x1 stride when channels/stride change)
+    ggml_tensor* a = ggml_gelu_erf(ctx, x);
+    a = conv_2d_f32(ctx, w((p + ".conv.1.weight").c_str()), a,
+                    stride, stride, k / 2, k / 2);
+    a = ggml_add(ctx, a, bias4(ctx, w((p + ".conv.1.bias").c_str()), a->ne[2]));
+    a = ggml_gelu_erf(ctx, a);
+    a = conv_2d_f32(ctx, w((p + ".conv.3.weight").c_str()), a, 1, 1, 1, 1);
+    a = ggml_add(ctx, a, bias4(ctx, w((p + ".conv.3.bias").c_str()), a->ne[2]));
+    ggml_tensor* skip = x;
+    if (x->ne[2] != a->ne[2] || stride != 1) {
+        skip = conv_2d_f32(ctx, w((p + ".skip_conv.weight").c_str()), x,
+                           stride, stride, 0, 0);
+        skip = ggml_add(ctx, skip,
+                        bias4(ctx, w((p + ".skip_conv.bias").c_str()),
+                              skip->ne[2]));
+    }
+    return ggml_add(ctx, a, skip);
+}
+
+// Static tracking tables (built once): the convex-upsample 3x3 neighbor
+// rows (zero-padded -> sentinel Ntot) and the bicubic-interpolated
+// refine_net pos_embed rows (official non-antialias Keys A=-0.75 kernel,
+// scale_factor = h2/32, 8x8 source grid -> (h2/4)x(w2/4)).
+void VGGTRuntime::Pi4Impl::build_trk_static_tables() {
+    for (int k = 0; k < 9; k++) {
+        const int ky = k / 3 - 1, kx = k % 3 - 1;
+        cidx[k].resize(Ntot);
+        for (int s = 0; s < S; s++)
+            for (int y = 0; y < h2; y++)
+                for (int x = 0; x < w2; x++) {
+                    const int y2 = y + ky, x2 = x + kx;
+                    const bool ok = y2 >= 0 && y2 < h2 && x2 >= 0 && x2 < w2;
+                    cidx[k][(size_t)s * Npix + y * w2 + x] =
+                        ok ? s * Npix + y2 * w2 + x2 : Ntot;
+                }
+    }
+    const HostTensor& pe = m->tensors.at("trk.head.refine_net.pos_embed");
+    const int G = h2 / 4;                     // output token grid side
+    std::vector<float> pef((size_t)384 * 64);
+    if (pe.type == GGML_TYPE_F32) {
+        std::memcpy(pef.data(), pe.data.data(), pef.size() * sizeof(float));
+    } else {
+        for (size_t i = 0; i < pef.size(); i++) {
+            ggml_fp16_t h16;
+            std::memcpy(&h16, pe.data.data() + i * 2, 2);
+            pef[i] = ggml_fp16_to_fp32(h16);
+        }
+    }
+    pos_rows.assign((size_t)384 * Pt, 0.0f);
+    if (G == 8) {                             // official identity branch
+        std::copy(pef.begin(), pef.end(), pos_rows.begin());
+        return;
+    }
+    const float sc = 8.0f / (float)G;         // 1/scale_factor
+    for (int a = 0; a < G; a++) {
+        const float cy = sc * (a + 0.5f) - 0.5f;
+        const int iy = (int)std::floor(cy);
+        const float ty = cy - (float)iy;
+        float wy[4]; int sy[4];
+        for (int i = 0; i < 4; i++) {
+            wy[i] = cubic_w_nonaa(ty + 1.0f - (float)i);
+            sy[i] = std::max(0, std::min(7, iy - 1 + i));
+        }
+        for (int b = 0; b < G; b++) {
+            const float cx = sc * (b + 0.5f) - 0.5f;
+            const int ix = (int)std::floor(cx);
+            const float tx = cx - (float)ix;
+            float wx[4]; int sx[4];
+            for (int j = 0; j < 4; j++) {
+                wx[j] = cubic_w_nonaa(tx + 1.0f - (float)j);
+                sx[j] = std::max(0, std::min(7, ix - 1 + j));
+            }
+            float* dst = pos_rows.data() + (size_t)384 * (a * G + b);
+            for (int i = 0; i < 4; i++)
+                for (int j = 0; j < 4; j++) {
+                    const float wgt = wy[i] * wx[j];
+                    const float* srcp =
+                        pef.data() + (size_t)384 * (sy[i] * 8 + sx[j]);
+                    for (int c = 0; c < 384; c++) dst[c] += wgt * srcp[c];
+                }
+        }
+    }
+}
+
+// Bilinear warp gather indices/weights from the current flow (host, per
+// iteration). Corner i: (x0 + (i&1), y0 + (i>>1)); out-of-bounds corners
+// address the sentinel zero row with weight 0 (grid_sample zeros padding).
+void VGGTRuntime::Pi4Impl::fill_warp_indices() {
+    for (int i = 0; i < 4; i++) { widx[i].resize(Ntot); wwgt[i].resize(Ntot); }
+#pragma omp parallel for schedule(static)
+    for (int n = 0; n < Ntot; n++) {
+        const int s = n / Npix, p = n % Npix;
+        const int y = p / w2, x = p % w2;
+        // trk_flow mirrors the ggml {2,Ntot} byte order: ne0=2 fastest =>
+        // INTERLEAVED (x,y) per pixel, NOT plane-first (pitfall #10; the
+        // plane-first read crossed x/y from iter1 on, iter0's zero flow
+        // hid it)
+        const float sx = (float)x + trk_flow[(size_t)2 * n];
+        const float sy = (float)y + trk_flow[(size_t)2 * n + 1];
+        const int x0 = (int)std::floor(sx), y0 = (int)std::floor(sy);
+        const float tx = sx - (float)x0, ty = sy - (float)y0;
+        for (int i = 0; i < 4; i++) {
+            const int cx = x0 + (i & 1), cy = y0 + (i >> 1);
+            const bool ok = cx >= 0 && cx < w2 && cy >= 0 && cy < h2;
+            widx[i][n] = ok ? s * Npix + cy * w2 + cx : Ntot;
+            wwgt[i][n] = ok ? ((i & 1) ? tx : 1.0f - tx) *
+                                  ((i >> 1) ? ty : 1.0f - ty)
+                            : 0.0f;
+        }
+    }
+}
+
+// N-aware PixelShuffle(2) (see the declaration comment): identical phase
+// math to the shared helper, but the intermediate reshapes carry Co*N in
+// ne3 so the batch axis survives.
+ggml_tensor* VGGTRuntime::Pi4Impl::pixel_shuffle2n(ggml_context* ctx,
+                                                   ggml_tensor* a) const {
+    const int64_t W4 = a->ne[0], H4 = a->ne[1];
+    const int64_t Co = a->ne[2] / 4, N = a->ne[3];
+    ggml_tensor* g[2][2];
+    for (int i = 0; i < 2; i++)
+        for (int j = 0; j < 2; j++)
+            g[i][j] = ggml_cont(ctx, ggml_view_4d(
+                ctx, a, W4, H4, Co, N, a->nb[1], a->nb[2] * 4, a->nb[3],
+                (size_t)(i * 2 + j) * a->nb[2]));
+    ggml_tensor* xc[2];
+    for (int i = 0; i < 2; i++) {
+        ggml_tensor* u = ggml_reshape_4d(ctx,
+            ggml_concat(ctx, g[i][0], g[i][1], 0), W4, 2, H4, Co * N);
+        xc[i] = ggml_cont(ctx, ggml_reshape_4d(
+            ctx, ggml_cont(ctx, ggml_permute(ctx, u, 1, 0, 2, 3)),
+            2 * W4, H4, Co, N));
+    }
+    ggml_tensor* v = ggml_reshape_4d(ctx,
+        ggml_concat(ctx, xc[0], xc[1], 1), 2 * W4, H4, 2, Co * N);
+    return ggml_cont(ctx, ggml_reshape_4d(
+        ctx, ggml_cont(ctx, ggml_permute(ctx, v, 0, 2, 1, 3)),
+        2 * W4, 2 * H4, Co, N));
+}
+
+// T0: static tracking features. motion tokens -> proj(LN+Linear) ->
+// ConvPyramid((512,256,128,128),128) [same structure as graph A's point
+// pyramid, 4 levels]; normalized images -> denorm clamp -> RGBEncoder ->
+// 128; fmap_conv(cat) -> 64 @ H/2. Then query-rotate the frame axis and
+// flatten to {64, N}; hidden0 = hidden_conv(cat(ref, features)).
+bool VGGTRuntime::Pi4Impl::build_graph_t0() {
+    t0ictx = ggml_init({ggml_tensor_overhead() * 16, nullptr, true});
+    if (!t0ictx) return false;
+    in_eps4 = ggml_new_tensor_4d(t0ictx, GGML_TYPE_F32, 1, 1, 1, 1);
+    ggml_set_input(in_eps4);
+    t0_mtok = ggml_new_tensor_3d(t0ictx, GGML_TYPE_F32, C, P, S);
+    t0_order = ggml_new_tensor_1d(t0ictx, GGML_TYPE_I32, S);
+    ggml_set_input(t0_mtok); ggml_set_input(t0_order);
+    const size_t kN = 2048;
+    t0ctx = ggml_init({ggml_tensor_overhead() * kN +
+                           ggml_graph_overhead_custom(kN, false), nullptr, true});
+    if (!t0ctx) return false;
+    ggml_context* gc = t0ctx;
+    // motion branch (official Tracker.proj + motion_features, f32)
+    ggml_tensor* pj = ln(gc, t0_mtok, w("trk.proj.0.weight"),
+                         w("trk.proj.0.bias"), 1e-5f);
+    pj = lin(gc, pj, w("trk.proj.1.weight"), w("trk.proj.1.bias"));
+#ifdef MAPGGML_ENABLE_DUMP
+    if (MAP_DUMP_ACTIVE()) {
+        ggml_set_output(pj);
+        t0_dbg.push_back(pj);
+        t0_dbg_names.push_back("p4_trk_proj");
+    }
+#endif
+    ggml_tensor* base = ggml_cont(gc, ggml_permute(gc, pj, 1, 0, 2, 3));
+    base = ggml_reshape_4d(gc, base, Wp, Hp, C, S);
+    ggml_tensor* uv[4];
+    for (int l = 0; l < 4; l++)
+        uv[l] = ggml_repeat(gc, a_uv[l],
+                            ggml_new_tensor_4d(gc, GGML_TYPE_F32,
+                                               Wp << l, Hp << l, 2, S));
+    ggml_tensor* l0 = ggml_concat(gc, base, uv[0], 2);      // {Wp,Hp,1026,S}
+    ggml_tensor* mo = conv1x1_p(gc, l0, "trk.motion_features.input_blocks.0");
+    mo = conv_residual(gc, mo, "trk.motion_features.res_blocks.0.0");
+    // batched resampler (the shared one's pixel_shuffle2 is N=1-only)
+    auto trk_resampler = [&](ggml_tensor* x, const std::string& p) {
+        ggml_tensor* a = conv3x3_rep(gc, x, p + ".0");
+        a = pixel_shuffle2n(gc, ggml_cont(gc, a));
+        return conv3x3_rep(gc, a, p + ".2");
+    };
+    for (int l = 1; l < 4; l++) {
+        mo = trk_resampler(mo,
+                       "trk.motion_features.resamplers." + std::to_string(l - 1));
+        mo = ggml_add(gc, mo, conv1x1_p(gc, uv[l],
+                        "trk.motion_features.input_blocks." + std::to_string(l)));
+        mo = conv_residual(gc, mo,
+                           "trk.motion_features.res_blocks." + std::to_string(l) + ".0");
+    }
+    mo = conv1x1_p(gc, mo, "trk.motion_features.output");   // {w2,h2,128,S}
+    // RGB branch: pi4.forward passes the NORMALIZED images to Tracker,
+    // which denormalizes them back ((images*std+mean).clamp(0,1),
+    // tracking.py L389-391). in_images here is RAW [0,1], so replicate the
+    // full normalize->denormalize round trip (fp identity up to rounding)
+    ggml_tensor* nrm = ggml_div(gc, ggml_sub(gc, in_images, in_mean), in_std);
+    ggml_tensor* rgb = ggml_clamp(gc,
+        ggml_add(gc, ggml_mul(gc, nrm, in_std), in_mean), 0.0f, 1.0f);
+    const std::string rp = "trk.rgb_encoder.";
+    ggml_tensor* first = rgb_residual(gc,
+        rgb_residual(gc, rgb, rp + "ds1", 7, 2), rp + "conv1", 3, 1);
+    ggml_tensor* second = rgb_residual(gc, first, rp + "conv2", 3, 2);
+    ggml_tensor* third = rgb_residual(gc, second, rp + "conv3", 3, 2);
+    ggml_tensor* fourth = rgb_residual(gc, third, rp + "conv4", 3, 2);
+    ggml_tensor* up = ggml_add(gc,
+        ggml_conv_transpose_2d_p0(gc, w((rp + "up_4.weight").c_str()), fourth, 2),
+        bias4(gc, w((rp + "up_4.bias").c_str()), 256));
+    third = rgb_residual(gc, ggml_add(gc, third, up), rp + "proj_3", 3, 1);
+    up = ggml_add(gc,
+        ggml_conv_transpose_2d_p0(gc, w((rp + "up_3.weight").c_str()), third, 2),
+        bias4(gc, w((rp + "up_3.bias").c_str()), 128));
+    second = rgb_residual(gc, ggml_add(gc, second, up), rp + "proj_2", 3, 1);
+    up = ggml_add(gc,
+        ggml_conv_transpose_2d_p0(gc, w((rp + "up_2.weight").c_str()), second, 2),
+        bias4(gc, w((rp + "up_2.bias").c_str()), 64));
+    ggml_tensor* rgbf = rgb_residual(gc, ggml_add(gc, first, up),
+                                     rp + "proj_1", 3, 1);  // {w2,h2,128,S}
+#ifdef MAPGGML_ENABLE_DUMP
+    if (MAP_DUMP_ACTIVE()) {
+        ggml_set_output(mo);
+        t0_dbg.push_back(mo);
+        t0_dbg_names.push_back("p4_trk_mfeat");
+        ggml_set_output(rgbf);
+        t0_dbg.push_back(rgbf);
+        t0_dbg_names.push_back("p4_trk_rgbf");
+    }
+#endif
+    ggml_tensor* feat = conv1x1_p(gc, ggml_concat(gc, mo, rgbf, 2),
+                                  "trk.head.fmap_conv");    // {w2,h2,64,S}
+#ifdef MAPGGML_ENABLE_DUMP
+    if (MAP_DUMP_ACTIVE()) {
+        ggml_set_output(feat);
+        t0_dbg.push_back(feat);
+        t0_dbg_names.push_back("p4_trk_features");
+    }
+#endif
+    // query rotation on the frame axis: {w2,h2,64,S} -> {64*Npix, S} rows,
+    // get_rows(order) -> reshape {64, N} (frame-major flat, p = y*w2+x)
+    ggml_tensor* fr = ggml_cont(gc, ggml_permute(gc, feat, 1, 2, 0, 3));
+    fr = ggml_reshape_2d(gc, fr, (int64_t)64 * Npix, S);
+    fr = ggml_get_rows(gc, fr, t0_order);
+    t0_feat = ggml_reshape_3d(gc, fr, 64, Npix, S);         // {64, N}
+    ggml_set_output(t0_feat);
+    t0_ref = ggml_cont(gc, ggml_view_2d(gc, t0_feat, 64, Npix,
+                                        t0_feat->nb[1], 0));
+    ggml_set_output(t0_ref);
+    ggml_tensor* ref_rep = ggml_repeat(gc, t0_ref,
+        ggml_new_tensor_2d(gc, GGML_TYPE_F32, 64, Ntot));
+    ggml_tensor* h0 = ggml_mul_mat(gc,
+        ggml_reshape_2d(gc, w("trk.head.hidden_conv.weight"), 128, 64),
+        ggml_concat(gc, ref_rep, ggml_reshape_2d(gc, t0_feat, 64, Ntot), 0));
+    t0_hidden0 = ggml_add(gc, h0,
+        ggml_reshape_3d(gc, w("trk.head.hidden_conv.bias"), 64, 1, 1));
+    ggml_set_output(t0_hidden0);
+    graph_t0 = ggml_new_graph_custom(gc, kN, false);
+#ifdef MAPGGML_ENABLE_DUMP
+    if (MAP_DUMP_ACTIVE())
+        for (ggml_tensor* t : t0_dbg)
+            ggml_build_forward_expand(graph_t0, t);
+#endif
+    ggml_build_forward_expand(graph_t0, t0_feat);
+    ggml_build_forward_expand(graph_t0, t0_ref);
+    ggml_build_forward_expand(graph_t0, t0_hidden0);
+    t0alloc = ggml_gallocr_new(ggml_backend_get_default_buffer_type(be.handle));
+    t0ibuf = ggml_backend_alloc_ctx_tensors(t0ictx, be.handle);
+    if (!t0ibuf) return false;
+    float epsv0 = 1e-5f;
+    ggml_backend_tensor_set(in_eps4, &epsv0, 0, sizeof(float));
+    if (!ggml_gallocr_alloc_graph(t0alloc, graph_t0)) {
+        log_error("pi4: tracking graph T0 allocation failed");
+        return false;
+    }
+    log_info("pi4: tracking graph T0 built (%d nodes)",
+             ggml_graph_n_nodes(graph_t0));
+    return true;
+}
+
+// Convex upsampling (official tracking.py convex_upsample): per-pixel
+// 9-way softmax mask over the 3x3 neighborhood, then 2x2 phase interleave.
+// weights {w2,h2,36,S} channel c = 4*k + ph (torch reshape (9,2,2)); field
+// {2, Ntot} (the caller pre-scales flow by 2, information stays unscaled).
+// Layout: permute weights channel-fastest {36,Npix,S}, view {4,9,Npix,S}
+// (i0 = ph = c%4, i1 = k = c/4), permute + softmax over k (ne0), reshape
+// rows {36,Ntot} with row = k + 9*ph; per-phase acc {2,Ntot} reshaped
+// {Npix,2,1,S}, concat phases on axis2 -> {Npix,2,4,S}, permute to channel
+// c*4+ph, pixel_shuffle2 -> {W,H,2,S}. OOB neighbors hit the sentinel zero
+// row (F.unfold zero padding).
+ggml_tensor* VGGTRuntime::Pi4Impl::convex_upsample(ggml_context* ctx,
+                                                   ggml_tensor* field,
+                                                   ggml_tensor* weights) {
+    ggml_tensor* m = ggml_cont(ctx, ggml_permute(ctx, weights, 1, 2, 0, 3));
+    m = ggml_reshape_3d(ctx, m, 36, Npix, S);            // channel-fastest
+    m = ggml_view_4d(ctx, m, 4, 9, Npix, S, 4 * sizeof(float),
+                     36 * sizeof(float), (size_t)36 * Npix * sizeof(float), 0);
+    m = ggml_cont(ctx, ggml_permute(ctx, m, 1, 0, 2, 3));  // {9,4,Npix,S}
+    // flatten the batch axes into ne1: the CUDA softmax grid is
+    // (ne1,ne2,ne3) and ne2 = Npix exceeds the 65535 grid-y limit
+    m = ggml_reshape_2d(ctx, m, 9, (int64_t)4 * Ntot);
+    m = ggml_soft_max(ctx, m);                           // softmax over k
+    // the mr row views below address mask row r = k+9*ph as a CONTIGUOUS
+    // Ntot block at byte offset r*Ntot*4, so the layout must be {Ntot,36}
+    // (n fastest). Softmax output {9,4*Ntot} is k-fastest — permute n to
+    // ne0 first (one cont per call), otherwise every mr row reads a
+    // scrambled mix of mask entries. NOTE ggml_permute axis_i is the
+    // DESTINATION of source axis i (ne[axis_i]=a->ne[i], ggml.c L3903),
+    // the inverse of numpy transpose: {9,4,Ntot} -> {Ntot,9,4} is (1,2,0,3)
+    m = ggml_reshape_3d(ctx, m, 9, 4, Ntot);
+    m = ggml_cont(ctx, ggml_permute(ctx, m, 1, 2, 0, 3));  // {Ntot,9,4}
+    m = ggml_reshape_2d(ctx, m, Ntot, 36);               // flat = n + Ntot*r
+#ifdef MAPGGML_ENABLE_DUMP
+    if (MAP_DUMP_ACTIVE()) {
+        ggml_set_output(m);
+        t1_dbg.push_back(m);
+        t1_dbg_names.push_back("p4_trk_cumask");         // {Ntot,36}
+    }
+#endif
+    ggml_tensor* aug = ggml_concat(ctx, field, t1_zero2, 1);  // {2,Ntot+1}
+#ifdef MAPGGML_ENABLE_DUMP
+    if (MAP_DUMP_ACTIVE()) {
+        ggml_set_output(aug);
+        t1_dbg.push_back(aug);
+        // distinguish the two calls: field ne1 == Ntot+1 only after concat;
+        // use the field's own name tag via a static counter per build
+        t1_dbg_names.push_back(std::string("p4_trk_cuaug_") +
+                               (cu_call_idx++ == 0 ? "flow" : "info"));
+    }
+#endif
+    ggml_tensor* phases[4];
+    for (int ph = 0; ph < 4; ph++) {
+        ggml_tensor* acc = nullptr;
+        for (int k = 0; k < 9; k++) {
+            ggml_tensor* gk = ggml_get_rows(ctx, aug, t1_cidx[k]);  // {2,Ntot}
+#ifdef MAPGGML_ENABLE_DUMP
+            if (MAP_DUMP_ACTIVE() && ph == 0 && k == 0) {
+                ggml_set_output(gk);
+                t1_dbg.push_back(gk);
+                t1_dbg_names.push_back("p4_trk_cug0");   // {2,Ntot}
+            }
+#endif
+            // view_1d + reshape: a view_2d here would synthesize
+            // nb2 = nb1*ne1 = Ntot^2*4 > uint32 max, tripping the CUDA
+            // bin-bcast stride assert even though ne2 == 1
+            ggml_tensor* mr = ggml_reshape_2d(ctx,
+                ggml_view_1d(ctx, m, Ntot,
+                             (size_t)(k + 9 * ph) * Ntot * sizeof(float)),
+                1, Ntot);
+            ggml_tensor* t = ggml_mul(ctx, gk, mr);
+#ifdef MAPGGML_ENABLE_DUMP
+            if (MAP_DUMP_ACTIVE() && ph == 0 && k == 4) {
+                ggml_set_output(mr);
+                t1_dbg.push_back(mr);
+                t1_dbg_names.push_back("p4_trk_cumr4");  // {1,Ntot}
+                ggml_set_output(t);
+                t1_dbg.push_back(t);
+                t1_dbg_names.push_back("p4_trk_cut4");   // {2,Ntot}
+            }
+#endif
+            acc = acc ? ggml_add(ctx, acc, t) : t;
+        }
+        // acc is {2,Ntot} INTERLEAVED (c fastest); the concat below needs
+        // {Npix,2,1,S} (pixel fastest). A bare reshape_4d would fold the
+        // channel into the pixel index — reorder via permute+cont first
+        ggml_tensor* a3 = ggml_reshape_3d(ctx, acc, 2, Npix, S);
+        phases[ph] = ggml_reshape_4d(ctx,
+            ggml_cont(ctx, ggml_permute(ctx, a3, 1, 0, 2, 3)),  // {Npix,2,S}
+            Npix, 2, 1, S);
+#ifdef MAPGGML_ENABLE_DUMP
+        if (MAP_DUMP_ACTIVE()) {
+            ggml_set_output(acc);
+            t1_dbg.push_back(acc);
+            t1_dbg_names.push_back("p4_trk_cuacc" + std::to_string(ph));
+        }
+#endif
+    }
+    ggml_tensor* cat = ggml_concat(
+        ctx, ggml_concat(ctx, phases[0], phases[1], 2),
+        ggml_concat(ctx, phases[2], phases[3], 2), 2);   // {Npix,2,4,S}
+    cat = ggml_cont(ctx, ggml_permute(ctx, cat, 0, 2, 1, 3));  // {Npix,4,2,S}
+    cat = ggml_reshape_4d(ctx, cat, w2, h2, 8, S);       // channel c*4+ph
+#ifdef MAPGGML_ENABLE_DUMP
+    if (MAP_DUMP_ACTIVE()) {
+        ggml_set_output(cat);
+        t1_dbg.push_back(cat);
+        t1_dbg_names.push_back("p4_trk_cucat");          // {w2,h2,8,S}
+    }
+#endif
+    return pixel_shuffle2n(ctx, cat);                    // {W,H,2,S}
+}
+
+// T1: ONE static RAFT iteration graph, run 5x by run_tracker (host swaps
+// flow/hidden and recomputes the warp gather indices each iteration).
+// Chain: warp gather -> warp_linear(194->64) -> patch_embed conv4s4 ->
+// +pos rows -> 12 spatial blocks (eps 1e-6) interleaved with 6 cross-view
+// blocks (eps 1e-5, per-patch attention over the frame axis) -> DPT-style
+// decode -> refine_transform(96->64) = updated hidden -> flow_head(64->4)
+// -> flow += update[:2]; convex upsample of 2*flow / update[2:] with the
+// 0.25-scaled upsample_weight mask (always computed; only iter4 is read).
+bool VGGTRuntime::Pi4Impl::build_graph_t1() {
+    t1ictx = ggml_init({ggml_tensor_overhead() * 32, nullptr, true});
+    if (!t1ictx) return false;
+    in_eps4 = ggml_new_tensor_4d(t1ictx, GGML_TYPE_F32, 1, 1, 1, 1);
+    ggml_set_input(in_eps4);
+    t1_flow = ggml_new_tensor_2d(t1ictx, GGML_TYPE_F32, 2, Ntot);
+    t1_hidden = ggml_new_tensor_2d(t1ictx, GGML_TYPE_F32, 64, Ntot);
+    t1_feat = ggml_new_tensor_2d(t1ictx, GGML_TYPE_F32, 64, Ntot);
+    t1_ref = ggml_new_tensor_2d(t1ictx, GGML_TYPE_F32, 64, Npix);
+    t1_pos = ggml_new_tensor_3d(t1ictx, GGML_TYPE_F32, 384, Pt, 1);
+    t1_zero64 = ggml_new_tensor_2d(t1ictx, GGML_TYPE_F32, 64, 1);
+    t1_zero2 = ggml_new_tensor_2d(t1ictx, GGML_TYPE_F32, 2, 1);
+    ggml_set_input(t1_flow); ggml_set_input(t1_hidden);
+    ggml_set_input(t1_feat); ggml_set_input(t1_ref); ggml_set_input(t1_pos);
+    ggml_set_input(t1_zero64); ggml_set_input(t1_zero2);
+    for (int i = 0; i < 4; i++) {
+        t1_widx[i] = ggml_new_tensor_1d(t1ictx, GGML_TYPE_I32, Ntot);
+        t1_wwgt[i] = ggml_new_tensor_2d(t1ictx, GGML_TYPE_F32, 1, Ntot);
+        ggml_set_input(t1_widx[i]); ggml_set_input(t1_wwgt[i]);
+    }
+    for (int k = 0; k < 9; k++) {
+        t1_cidx[k] = ggml_new_tensor_1d(t1ictx, GGML_TYPE_I32, Ntot);
+        ggml_set_input(t1_cidx[k]);
+    }
+    const size_t kN = 8192;
+    t1ctx = ggml_init({ggml_tensor_overhead() * kN +
+                           ggml_graph_overhead_custom(kN, false), nullptr, true});
+    if (!t1ctx) return false;
+    ggml_context* gc = t1ctx;
+    // official FusionResidual: x + conv2(relu(conv1(relu(x)))) — the
+    // residual base is the ORIGINAL x (pi3's rcu bases on relu(x), so it
+    // cannot be reused here).
+    auto fusion_rcu = [&](ggml_tensor* x, const std::string& p) {
+        ggml_tensor* a = ggml_relu(gc, x);
+        a = ggml_add(gc, conv_2d_f32(gc, w((p + ".conv1.weight").c_str()), a,
+                                      1, 1, 1, 1),
+                     bias4(gc, w((p + ".conv1.bias").c_str()), a->ne[2]));
+        a = ggml_relu(gc, a);
+        a = ggml_add(gc, conv_2d_f32(gc, w((p + ".conv2.weight").c_str()), a,
+                                      1, 1, 1, 1),
+                     bias4(gc, w((p + ".conv2.bias").c_str()), a->ne[2]));
+        return ggml_add(gc, a, x);
+    };
+    auto fusion_block = [&](ggml_tensor* x, ggml_tensor* skip,
+                            const std::string& p, int64_t tw, int64_t th) {
+        if (skip) x = ggml_add(gc, x, fusion_rcu(skip, p + ".resConfUnit1"));
+        x = fusion_rcu(x, p + ".resConfUnit2");
+        x = ggml_interpolate(gc, x, tw, th, x->ne[2], x->ne[3],
+                             GGML_SCALE_MODE_BILINEAR |
+                                 GGML_SCALE_FLAG_ALIGN_CORNERS);
+        return conv1x1_p(gc, x, p + ".out_conv");
+    };
+    // 1. bilinear warp gather (host indices; sentinel row = zero padding)
+    ggml_tensor* aug = ggml_concat(gc, t1_feat, t1_zero64, 1);
+    ggml_tensor* sampled = nullptr;
+    for (int i = 0; i < 4; i++) {
+        ggml_tensor* g = ggml_get_rows(gc, aug, t1_widx[i]);
+        ggml_tensor* t = ggml_mul(gc, g, t1_wwgt[i]);
+#ifdef MAPGGML_ENABLE_DUMP
+        if (MAP_DUMP_ACTIVE()) {
+            ggml_set_output(g);
+            t1_dbg.push_back(g);
+            t1_dbg_names.push_back("p4_trk_gather" + std::to_string(i));
+        }
+#endif
+        sampled = sampled ? ggml_add(gc, sampled, t) : t;
+    }
+    // 2. warp_linear(cat(ref, sampled, hidden, flow)) 194 -> 64
+    ggml_tensor* ref_rep = ggml_repeat(gc, t1_ref,
+        ggml_new_tensor_2d(gc, GGML_TYPE_F32, 64, Ntot));
+    ggml_tensor* cat = ggml_concat(gc,
+        ggml_concat(gc, ref_rep, sampled, 0),
+        ggml_concat(gc, t1_hidden, t1_flow, 0), 0);      // {194, Ntot}
+    ggml_tensor* proj = ggml_mul_mat(gc,
+        ggml_reshape_2d(gc, w("trk.head.warp_linear.weight"), 194, 64), cat);
+    proj = ggml_add(gc, proj,
+        ggml_reshape_3d(gc, w("trk.head.warp_linear.bias"), 64, 1, 1));
+    // 3. patch_embed conv4s4 -> tokens {384, Pt, S} + interpolated pos rows
+    ggml_tensor* x = ggml_cont(gc, ggml_permute(gc,
+        ggml_reshape_4d(gc, proj, 64, w2, h2, S), 2, 0, 1, 3));
+    x = conv_2d_f32(gc, w("trk.head.refine_net.patch_embed.weight"), x,
+                    4, 4, 0, 0);
+    x = ggml_add(gc, x,
+        bias4(gc, w("trk.head.refine_net.patch_embed.bias"), 384));
+    x = ggml_cont(gc, ggml_permute(gc, x, 1, 2, 0, 3));  // {384,G,G,S}
+    x = ggml_reshape_3d(gc, x, 384, Pt, S);
+    x = ggml_add(gc, x, ggml_repeat(gc, t1_pos,
+        ggml_new_tensor_3d(gc, GGML_TYPE_F32, 384, Pt, S)));
+    // 4. 12 spatial blocks + 6 cross-view blocks (odd i; per-patch
+    // attention over the frame axis: {384,Pt,S} -> {384,S,Pt})
+    ggml_tensor* taps[4];
+    const int G = h2 / 4;
+    for (int i = 0; i < 12; i++) {
+        x = block4(gc, x, "trk.head.refine_net.blks." + std::to_string(i),
+                   384, 6, false, nullptr, nullptr, nullptr, nullptr,
+                   nullptr, nullptr, Pt, S, nullptr, false, nullptr, 1e-6f);
+        if (i % 2 == 1) {
+            ggml_tensor* t = ggml_cont(gc, ggml_permute(gc, x, 0, 2, 1, 3));
+            t = block4(gc, t,
+                       "trk.head.tblk." + std::to_string(i / 2) +
+                           ".self_attn_block",
+                       384, 6, false, nullptr, nullptr, nullptr, nullptr,
+                       nullptr, nullptr, S, Pt, nullptr, false, nullptr,
+                       1e-5f);
+            x = ggml_cont(gc, ggml_permute(gc, t, 0, 2, 1, 3));
+        }
+        if (i == 2 || i == 5 || i == 8 || i == 11)
+            taps[i == 2 ? 0 : i == 5 ? 1 : i == 8 ? 2 : 3] = x;
+    }
+    // 5. TrackingPyramid decode: projects 1x1 -> resize -> layerN_rn
+    // (conv3, NO bias) -> refinenet4..1 fusion chain -> output_conv1 ->
+    // bilinear back to {w2,h2}
+    ggml_tensor* pyr[4];
+    const std::string dp = "trk.head.refine_net.dpt_head.";
+    const std::string sc = "trk.head.dpt.";
+    const int ch[4] = {48, 96, 192, 384};
+    for (int j = 0; j < 4; j++) {
+        ggml_tensor* f = ggml_cont(gc, ggml_permute(gc,
+            ggml_reshape_4d(gc, taps[j], 384, G, G, S), 2, 0, 1, 3));
+        f = conv1x1_p(gc, f, dp + "projects." + std::to_string(j));
+        const std::string rl = dp + "resize_layers." + std::to_string(j);
+        if (j == 0 || j == 1) {
+            f = ggml_add(gc,
+                ggml_conv_transpose_2d_p0(gc, w((rl + ".weight").c_str()), f,
+                                          j == 0 ? 4 : 2),
+                bias4(gc, w((rl + ".bias").c_str()), ch[j]));
+        } else if (j == 3) {
+            f = conv_2d_f32(gc, w((rl + ".weight").c_str()), f, 2, 2, 1, 1);
+            f = ggml_add(gc, f, bias4(gc, w((rl + ".bias").c_str()), ch[j]));
+        }
+        pyr[j] = conv_2d_f32(gc,
+            w((sc + "layer" + std::to_string(j + 1) + "_rn.weight").c_str()),
+            f, 1, 1, 1, 1);                              // bias=False
+    }
+    ggml_tensor* f = fusion_block(pyr[3], nullptr, sc + "refinenet4", G, G);
+    f = fusion_block(f, pyr[2], sc + "refinenet3", 2 * G, 2 * G);
+    f = fusion_block(f, pyr[1], sc + "refinenet2", 4 * G, 4 * G);
+    f = fusion_block(f, pyr[0], sc + "refinenet1", W, H);
+    ggml_tensor* refined = conv_2d_f32(gc,
+        w((sc + "output_conv1.weight").c_str()), f, 1, 1, 1, 1);
+    refined = ggml_add(gc, refined,
+        bias4(gc, w((sc + "output_conv1.bias").c_str()), 32));
+    refined = ggml_interpolate(gc, refined, w2, h2, 32, S,
+                               GGML_SCALE_MODE_BILINEAR |
+                                   GGML_SCALE_FLAG_ALIGN_CORNERS);
+#ifdef MAPGGML_ENABLE_DUMP
+    if (MAP_DUMP_ACTIVE()) {
+        ggml_set_output(refined);
+        t1_dbg.push_back(refined);
+        t1_dbg_names.push_back("p4_trk_refined");
+    }
+#endif
+    ggml_tensor* rf = ggml_cont(gc, ggml_permute(gc, refined, 1, 2, 0, 3));
+    rf = ggml_reshape_2d(gc, rf, 32, Ntot);
+    // 6. refine_transform(cat(refined, hidden)) 96 -> 64 = updated hidden
+    ggml_tensor* upd = ggml_mul_mat(gc,
+        ggml_reshape_2d(gc, w("trk.head.refine_transform.weight"), 96, 64),
+        ggml_concat(gc, rf, t1_hidden, 0));
+    upd = ggml_add(gc, upd,
+        ggml_reshape_3d(gc, w("trk.head.refine_transform.bias"), 64, 1, 1));
+    t1_hidden_new = upd;
+    // 7. flow_head / upsample_weight: conv3 64->128 + relu + conv1x1
+    // (official runs these in an explicit f32 island; the graph is f32)
+    ggml_tensor* u = ggml_cont(gc, ggml_permute(gc,
+        ggml_reshape_4d(gc, upd, 64, w2, h2, S), 2, 0, 1, 3));
+    auto head_conv = [&](ggml_tensor* xin, const std::string& p) {
+        ggml_tensor* a = conv_2d_f32(gc, w((p + ".0.weight").c_str()), xin,
+                                      1, 1, 1, 1);
+        a = ggml_relu(gc, ggml_add(gc, a,
+            bias4(gc, w((p + ".0.bias").c_str()), 128)));
+        return conv1x1_p(gc, a, p + ".2");
+    };
+    ggml_tensor* update = head_conv(u, "trk.head.flow_head");  // {w2,h2,4,S}
+    update = ggml_cont(gc, ggml_permute(gc, update, 1, 2, 0, 3));
+    update = ggml_reshape_2d(gc, update, 4, Ntot);
+    t1_flow_new = ggml_add(gc, t1_flow,
+        ggml_view_2d(gc, update, 2, Ntot, update->nb[1], 0));
+    // 8. convex upsample (official iter4-only; computed every iteration
+    // here — ~80 nodes vs the 12-block backbone, not worth a second graph)
+    ggml_tensor* wgt = ggml_scale(gc, head_conv(u, "trk.head.upsample_weight"),
+                                  0.25f);
+    // update is {4,Ntot} INTERLEAVED (ne0=4 fastest): channels 2:3 start
+    // at byte offset 2*sizeof(float), NOT 2*Ntot (that plane-first offset
+    // landed on frame1's flow channels and ran past the buffer end)
+    ggml_tensor* info = ggml_view_2d(gc, update, 2, Ntot, update->nb[1],
+                                     2 * sizeof(float));
+    cu_call_idx = 0;
+    ggml_tensor* flow2 = ggml_scale(gc, t1_flow_new, 2.0f);
+#ifdef MAPGGML_ENABLE_DUMP
+    if (MAP_DUMP_ACTIVE()) {
+        ggml_set_output(flow2);
+        t1_dbg.push_back(flow2);
+        t1_dbg_names.push_back("p4_trk_flow2");          // {2,Ntot}
+    }
+#endif
+    t1_up_flow = convex_upsample(gc, flow2, wgt);
+    t1_up_info = convex_upsample(gc, info, wgt);
+    ggml_set_output(t1_hidden_new); ggml_set_output(t1_flow_new);
+    ggml_set_output(t1_up_flow); ggml_set_output(t1_up_info);
+#ifdef MAPGGML_ENABLE_DUMP
+    if (MAP_DUMP_ACTIVE()) {
+        auto dbg = [&](ggml_tensor* t, const char* name) {
+            ggml_set_output(t);
+            t1_dbg.push_back(t);
+            t1_dbg_names.push_back(name);
+        };
+        dbg(sampled, "p4_trk_sampled");
+        dbg(proj, "p4_trk_projected");
+        dbg(update, "p4_trk_update");
+        dbg(t1_up_flow, "p4_trk_upflow");   // {W,H,2,S} -> (S,2,H,W)
+        dbg(t1_up_info, "p4_trk_upinfo");   // {W,H,2,S} -> (S,2,H,W)
+        dbg(wgt, "p4_trk_upw");             // {w2,h2,36,S} -> (S,36,h2,w2)
+        dbg(t1_flow_new, "p4_trk_flownew"); // {2,Ntot} interleaved
+    }
+#endif
+    graph_t1 = ggml_new_graph_custom(gc, kN, false);
+#ifdef MAPGGML_ENABLE_DUMP
+    // debug nodes first => graph leafs => dedicated buffers (see the
+    // graph_mm comment: post-hoc expansion is a no-op)
+    if (MAP_DUMP_ACTIVE())
+        for (ggml_tensor* t : t1_dbg)
+            ggml_build_forward_expand(graph_t1, t);
+#endif
+    ggml_build_forward_expand(graph_t1, t1_hidden_new);
+    ggml_build_forward_expand(graph_t1, t1_flow_new);
+    ggml_build_forward_expand(graph_t1, t1_up_flow);
+    ggml_build_forward_expand(graph_t1, t1_up_info);
+    t1alloc = ggml_gallocr_new(ggml_backend_get_default_buffer_type(be.handle));
+    t1ibuf = ggml_backend_alloc_ctx_tensors(t1ictx, be.handle);
+    if (!t1ibuf) return false;
+    // static uploads (feat/ref are refreshed per run by run_tracker)
+    std::vector<float> z64(64, 0.0f), z2(2, 0.0f);
+    ggml_backend_tensor_set(t1_zero64, z64.data(), 0, z64.size() * 4);
+    ggml_backend_tensor_set(t1_zero2, z2.data(), 0, z2.size() * 4);
+    float epsv1 = 1e-5f;
+    ggml_backend_tensor_set(in_eps4, &epsv1, 0, sizeof(float));
+    for (int k = 0; k < 9; k++)
+        ggml_backend_tensor_set(t1_cidx[k], cidx[k].data(), 0,
+                                (size_t)Ntot * sizeof(int32_t));
+    ggml_backend_tensor_set(t1_pos, pos_rows.data(), 0, pos_rows.size() * 4);
+    if (!ggml_gallocr_alloc_graph(t1alloc, graph_t1)) {
+        log_error("pi4: tracking graph T1 allocation failed");
+        return false;
+    }
+    log_info("pi4: tracking graph T1 built (%d nodes)",
+             ggml_graph_n_nodes(graph_t1));
+    return true;
+}
+
+// Drive the 5-iteration RAFT loop and assemble the official track output
+// contract: tracks {S,H,W,2} full-res pixel coords relative to the QUERY
+// frame, visibility / track_conf {S,H,W} sigmoid probabilities.
+bool VGGTRuntime::Pi4Impl::run_tracker(VGGTOutputs& out) {
+    if (S < 2) {
+        log_error("pi4: tracking requires at least 2 views");
+        return false;
+    }
+#ifdef MAPGGML_ENABLE_DUMP
+    auto p4_dump = [&](const void* data, size_t nbytes,
+                       const std::string& name) {
+        FILE* fp = fopen((std::string(MAP_DUMP_DIR()) + "/" + name + ".bin").c_str(),
+                         "wb");
+        if (fp) { fwrite(data, 1, nbytes, fp); fclose(fp); }
+    };
+#endif
+    // T0: static features from the motion tokens
+    ggml_backend_tensor_set(t0_mtok, out.motion_tokens.data(), 0,
+                            (size_t)C * P * S * sizeof(float));
+    std::vector<int32_t> order(S);
+    for (int s = 0; s < S; s++) order[s] = (s + opts.query_frame) % S;
+    ggml_backend_tensor_set(t0_order, order.data(), 0, S * sizeof(int32_t));
+        ggml_backend_graph_compute(be.handle, graph_t0);
+        trk_feat.resize((size_t)64 * Ntot);
+    trk_ref.resize((size_t)64 * Npix);
+    trk_hidden.resize((size_t)64 * Ntot);
+    ggml_backend_tensor_get(t0_feat, trk_feat.data(), 0, trk_feat.size() * 4);
+    ggml_backend_tensor_get(t0_ref, trk_ref.data(), 0, trk_ref.size() * 4);
+    ggml_backend_tensor_get(t0_hidden0, trk_hidden.data(), 0,
+                            trk_hidden.size() * 4);
+    ggml_backend_tensor_set(t1_feat, trk_feat.data(), 0, trk_feat.size() * 4);
+    ggml_backend_tensor_set(t1_ref, trk_ref.data(), 0, trk_ref.size() * 4);
+#ifdef MAPGGML_ENABLE_DUMP
+    if (MAP_DUMP_ACTIVE()) {
+        p4_dump(trk_feat.data(), trk_feat.size() * 4, "p4_trk_feat_rot");
+        p4_dump(trk_hidden.data(), trk_hidden.size() * 4, "p4_trk_hidden0");
+        // T0 graph nodes are valid only NOW (after the T0 compute)
+        for (size_t i = 0; i < t0_dbg.size(); i++) {
+            std::vector<float> tmp(ggml_nelements(t0_dbg[i]));
+            ggml_backend_tensor_get(t0_dbg[i], tmp.data(), 0, tmp.size() * 4);
+            p4_dump(tmp.data(), tmp.size() * 4, t0_dbg_names[i]);
+        }
+    }
+#endif
+    trk_flow.assign((size_t)2 * Ntot, 0.0f);
+    for (int it = 0; it < 5; it++) {
+        fill_warp_indices();
+        ggml_backend_tensor_set(t1_flow, trk_flow.data(), 0,
+                                trk_flow.size() * 4);
+        ggml_backend_tensor_set(t1_hidden, trk_hidden.data(), 0,
+                                trk_hidden.size() * 4);
+        for (int i = 0; i < 4; i++) {
+            ggml_backend_tensor_set(t1_widx[i], widx[i].data(), 0,
+                                    (size_t)Ntot * sizeof(int32_t));
+            ggml_backend_tensor_set(t1_wwgt[i], wwgt[i].data(), 0,
+                                    (size_t)Ntot * 4);
+        }
+                ggml_backend_graph_compute(be.handle, graph_t1);
+                ggml_backend_tensor_get(t1_flow_new, trk_flow.data(), 0,
+                                trk_flow.size() * 4);
+        ggml_backend_tensor_get(t1_hidden_new, trk_hidden.data(), 0,
+                                trk_hidden.size() * 4);
+#ifdef MAPGGML_ENABLE_DUMP
+        if (MAP_DUMP_ACTIVE()) {
+            p4_dump(trk_flow.data(), trk_flow.size() * 4,
+                    "p4_trk_iter" + std::to_string(it) + "_flow");
+            for (int i = 0; i < 4; i++) {
+                p4_dump(widx[i].data(), widx[i].size() * 4,
+                        "p4_trk_iter" + std::to_string(it) + "_widx" +
+                            std::to_string(i));
+                p4_dump(wwgt[i].data(), wwgt[i].size() * 4,
+                        "p4_trk_iter" + std::to_string(it) + "_wwgt" +
+                            std::to_string(i));
+            }
+            // T1 graph nodes: valid after THIS iteration's compute; the
+            // scratch buffers are reused across iterations, so flush now
+            for (size_t i = 0; i < t1_dbg.size(); i++) {
+                std::vector<float> tmp(ggml_nelements(t1_dbg[i]));
+                ggml_backend_tensor_get(t1_dbg[i], tmp.data(), 0,
+                                        tmp.size() * 4);
+                p4_dump(tmp.data(), tmp.size() * 4,
+                        t1_dbg_names[i] + "_iter" + std::to_string(it));
+            }
+        }
+#endif
+    }
+    std::vector<float> uf((size_t)W * H * 2 * S), ui((size_t)W * H * 2 * S);
+    ggml_backend_tensor_get(t1_up_flow, uf.data(), 0, uf.size() * 4);
+    ggml_backend_tensor_get(t1_up_info, ui.data(), 0, ui.size() * 4);
+    // official assembly: up_flow -= up_flow[rotated frame0 (= query frame
+    // q)], += coordinate grid; restore = argsort(order) -> src=(s-q+S)%S.
+    const int q = opts.query_frame;
+    const size_t plane = (size_t)W * H;
+    out.tracks.resize((size_t)S * plane * 2);
+    out.visibility.resize((size_t)S * plane);
+    out.track_conf.resize((size_t)S * plane);
+    for (int s = 0; s < S; s++) {
+        const int src = (s - q + S) % S;
+        const size_t base = (size_t)src * 2 * plane;
+        const size_t qbase = (size_t)q * 2 * plane;
+        for (int y = 0; y < H; y++)
+            for (int x = 0; x < W; x++) {
+                const size_t p = (size_t)y * W + x;
+                for (int c = 0; c < 2; c++)
+                    out.tracks[((size_t)s * plane + p) * 2 + c] =
+                        uf[base + c * plane + p] - uf[qbase + c * plane + p] +
+                        (float)(c == 0 ? x : y);
+                // official return order: information[:, :, 0] = visibility,
+                // information[:, :, 1] = track_confidence (tracking.py L364;
+                // update channels 2/3 feed the info field in that order)
+                out.visibility[(size_t)s * plane + p] =
+                    1.0f / (1.0f + std::exp(-ui[base + p]));
+                out.track_conf[(size_t)s * plane + p] =
+                    1.0f / (1.0f + std::exp(-ui[base + plane + p]));
+            }
+    }
+    return true;
+}
+
+// ---- motion mask (p2s7) ----
+// Static index tables for the Hiera window partition/unpartition and the
+// bicubic-interpolated pos_embed. The encoder input is ALWAYS 1024x1024
+// (official resize), so every grid/window shape is a compile-time constant
+// of the resolution — no dynamic connectivity anywhere in this head.
+void VGGTRuntime::Pi4Impl::build_mm_static_tables() {
+    // partition rows: t' = ((wy*nwx + wx)*win + iy)*win + ix over the
+    // PADDED grid; value = source pixel y*H+x, or the sentinel N (= zero
+    // row) for padding slots. unpartition rows: output pixel (y,x) of the
+    // CROPPED Ho x Ho grid -> window-token row at window' (win/2 if the
+    // block downsamples, else win).
+    auto part = [&](int Hg, int win, std::vector<int32_t>& out) {
+        // floor-mod pad: C++ `-Hg % win` keeps the sign (-64%14=-8 -> pH=56
+        // instead of 70, silently shrinking the window grid at blk4+)
+        const int pH = Hg + (win - Hg % win) % win, nw = pH / win;
+        out.resize((size_t)nw * nw * win * win);
+        for (int wy = 0; wy < nw; wy++)
+            for (int wx = 0; wx < nw; wx++)
+                for (int iy = 0; iy < win; iy++)
+                    for (int ix = 0; ix < win; ix++) {
+                        const int y = wy * win + iy, x = wx * win + ix;
+                        out[((size_t)(wy * nw + wx) * win + iy) * win + ix] =
+                            (y < Hg && x < Hg) ? y * Hg + x : Hg * Hg;
+                    }
+    };
+    auto unpart = [&](int Ho, int win, std::vector<int32_t>& out) {
+        const int pH = Ho + (win - Ho % win) % win, nw = pH / win;
+        out.resize((size_t)Ho * Ho);
+        for (int y = 0; y < Ho; y++)
+            for (int x = 0; x < Ho; x++)
+                out[(size_t)y * Ho + x] =
+                    ((y / win) * nw + x / win) * win * win +
+                    (y % win) * win + (x % win);
+    };
+    part(256, 8, mm_pidx[0]);   // blocks 0,1
+    part(128, 4, mm_pidx[1]);   // blocks 2,3
+    part(64, 14, mm_pidx[2]);   // blocks 4..14 (pad 70)
+    part(32, 7, mm_pidx[3]);    // block 15 (pad 35)
+    unpart(256, 8, mm_uidx[0]); // block 0
+    unpart(128, 4, mm_uidx[1]); // block 1 (ds, win'=4) + block 2
+    unpart(64, 2, mm_uidx[2]);  // block 3 (ds, win'=2)
+    unpart(64, 14, mm_uidx[3]); // blocks 4..13 (crop 70->64)
+    unpart(32, 7, mm_uidx[4]);  // block 14 (ds, win'=7) + block 15
+    // pos_embed: bicubic 7x7 -> 256x256 (align_corners=False, Keys A=-0.75,
+    // border-clamped — same kernel as the tracker pos rows, verified vs
+    // F.interpolate) + pos_embed_window tiled every 8 pixels. Stored in
+    // the spatial conv layout {256,256,96,1} (flat = x + 256*(y + 256*c)).
+    const HostTensor& pe = m->tensors.at("mmask.encoder.pos_embed");
+    const HostTensor& pw = m->tensors.at("mmask.encoder.pos_embed_window");
+    auto rd = [&](const HostTensor& t, size_t i) {
+        if (t.type == GGML_TYPE_F32) {
+            float v; std::memcpy(&v, t.data.data() + i * 4, 4); return v;
+        }
+        ggml_fp16_t h; std::memcpy(&h, t.data.data() + i * 2, 2);
+        return ggml_fp16_to_fp32(h);
+    };
+    mm_pos_rows.resize((size_t)256 * 256 * 96);
+    for (int y = 0; y < 256; y++) {
+        const float sy = (y + 0.5f) * 7.0f / 256.0f - 0.5f;
+        const int y0 = (int)std::floor(sy);
+        float wy[4]; int yi[4];
+        for (int j = -1; j <= 2; j++) {
+            wy[j + 1] = cubic_w_nonaa(sy - (y0 + j));
+            yi[j + 1] = std::min(6, std::max(0, y0 + j));
+        }
+        for (int x = 0; x < 256; x++) {
+            const float sx = (x + 0.5f) * 7.0f / 256.0f - 0.5f;
+            const int x0 = (int)std::floor(sx);
+            float wx[4]; int xi[4];
+            for (int i = -1; i <= 2; i++) {
+                wx[i + 1] = cubic_w_nonaa(sx - (x0 + i));
+                xi[i + 1] = std::min(6, std::max(0, x0 + i));
+            }
+            for (int c = 0; c < 96; c++) {
+                float v = 0.0f;
+                for (int j = 0; j < 4; j++)
+                    for (int i = 0; i < 4; i++)
+                        v += wy[j] * wx[i] *
+                             rd(pe, (size_t)c * 49 + yi[j] * 7 + xi[i]);
+                v += rd(pw, (size_t)c * 64 + (y % 8) * 8 + (x % 8));
+                mm_pos_rows[(size_t)x + 256 * (y + 256 * c)] = v;
+            }
+        }
+    }
+}
+
+// One Hiera block on spatial features x {W,H,C,1} (square grids only —
+// the 1024 encoder input makes every stage square). Window attention runs
+// with the window count as the flash-attn batch axis; downsample blocks
+// max-pool the QUERY 2x2 per window (K/V stay full-window) and the
+// shortcut is pool(proj(norm1(x))). eps=1e-6 everywhere in the encoder.
+ggml_tensor* VGGTRuntime::Pi4Impl::hiera_block(
+        ggml_context* ctx, ggml_tensor* x, int idx, int dim, int odim,
+        int nheads, int win, bool ds, ggml_tensor* pidx, ggml_tensor* uidx,
+        int Ho) {
+    const int Hb = (int)x->ne[1], Wb = (int)x->ne[0];
+    const std::string p = "mmask.encoder.blocks." + std::to_string(idx);
+    auto dbg = [&](ggml_tensor* t, const std::string& nm) {
+#ifdef MAPGGML_ENABLE_DUMP
+        if (MAP_DUMP_ACTIVE()) {
+            ggml_set_output(t);
+            mm_dbg.push_back(t);
+            mm_dbg_names.push_back(nm);
+        }
+#else
+        (void)t; (void)nm;
+#endif
+    };
+    // channel-last tokens {C,N,1}: LN normalizes over ne0 = channels
+    ggml_tensor* xt = ggml_reshape_3d(ctx,
+        ggml_cont(ctx, ggml_permute(ctx, x, 1, 2, 0, 3)), dim, Hb * Wb, 1);
+    ggml_tensor* h = ln(ctx, xt, w((p + ".norm1.weight").c_str()),
+                        w((p + ".norm1.bias").c_str()), 1e-6f);
+    ggml_tensor* sc = x;
+    if (ds) {
+        ggml_tensor* pr = lin(ctx, h, w((p + ".proj.weight").c_str()),
+                              w((p + ".proj.bias").c_str()));
+        pr = ggml_reshape_3d(ctx, pr, odim, Wb, Hb);   // flat c + odim*(x+Wb*y)
+        pr = ggml_cont(ctx, ggml_permute(ctx, pr, 2, 0, 1, 3));  // {Wb,Hb,odim,1}
+        sc = ggml_pool_2d(ctx, pr, GGML_OP_POOL_MAX, 2, 2, 2, 2, 0, 0);
+    }
+    ggml_tensor* part;
+    int T, nwin;
+    if (win) {
+        T = win * win;
+        nwin = (int)(pidx->ne[0] / T);
+        ggml_tensor* aug = ggml_concat(ctx,
+            ggml_reshape_2d(ctx, h, dim, Hb * Wb),
+            ggml_view_2d(ctx, mm_zero, dim, 1, mm_zero->nb[1], 0), 1);
+        part = ggml_reshape_3d(ctx, ggml_get_rows(ctx, aug, pidx),
+                               dim, T, nwin);
+    } else {
+        T = Hb * Wb; nwin = 1; part = h;
+    }
+    const int dh = odim / nheads;
+    auto qkv = [&](const char* nm) {
+        return lin(ctx, part, w((p + ".attn." + nm + ".weight").c_str()),
+                   w((p + ".attn." + nm + ".bias").c_str()));
+    };
+    ggml_tensor* q = qkv("q"), * k = qkv("k"), * v = qkv("v");
+    int Tq = T;
+    if (ds) {
+        // q {odim,T,nwin} is channel-fastest; pool needs spatial layout
+        q = ggml_reshape_4d(ctx, q, odim, win, win, nwin);
+        q = ggml_cont(ctx, ggml_permute(ctx, q, 2, 0, 1, 3));  // {win,win,odim,nwin}
+        q = ggml_pool_2d(ctx, q, GGML_OP_POOL_MAX, 2, 2, 2, 2, 0, 0);
+        Tq = (win / 2) * (win / 2);
+        q = ggml_reshape_3d(ctx, q, Tq, odim, nwin);   // spatial-fastest pool out
+        q = ggml_cont(ctx, ggml_permute(ctx, q, 1, 0, 2, 3));  // {odim,Tq,nwin}
+    }
+    auto heads4 = [&](ggml_tensor* t, int Tt) {
+        t = ggml_reshape_4d(ctx, t, dh, nheads, Tt, nwin);
+        return ggml_cont(ctx, ggml_permute(ctx, t, 0, 2, 1, 3));
+    };
+    ggml_tensor* o = attention_out(ctx, heads4(q, Tq), heads4(k, T),
+                                   heads4(v, T),
+                                   1.0f / std::sqrt((float)dh), f32_attn());
+    // FA result ne is ALREADY {dh, nh, Tq, nwin} (ggml returns it
+    // "permuted", see the backbone attention comment) — the head merge
+    // is a plain reshape; an extra permute here scrambles nh>1 blocks
+    o = ggml_reshape_3d(ctx, o, odim, Tq, nwin);
+    o = lin(ctx, o, w((p + ".attn.proj.weight").c_str()),
+            w((p + ".attn.proj.bias").c_str()));
+    ggml_tensor* y;
+    if (win) {
+        ggml_tensor* of = ggml_reshape_2d(ctx, o, odim, Tq * nwin);
+        // get_rows out {odim,Ho*Ho} is channel-fastest — reaching the
+        // spatial {Ho,Ho,odim,1} needs permute+cont, NOT a bare reshape
+        // (the reshape kept c-fastest bytes under spatial metadata and
+        // scrambled every downstream block; same class as the tracker
+        // acc-reshape bug)
+        y = ggml_reshape_3d(ctx, ggml_get_rows(ctx, of, uidx), odim, Ho, Ho);
+        y = ggml_cont(ctx, ggml_permute(ctx, y, 2, 0, 1, 3));  // {Ho,Ho,odim,1}
+    } else {
+        y = ggml_reshape_3d(ctx, o, odim, Wb, Hb);
+        y = ggml_cont(ctx, ggml_permute(ctx, y, 2, 0, 1, 3));  // {Wb,Hb,odim,1}
+    }
+    y = ggml_add(ctx, sc, y);
+    ggml_tensor* yt = ggml_reshape_3d(ctx,
+        ggml_cont(ctx, ggml_permute(ctx, y, 1, 2, 0, 3)), odim, Ho * Ho, 1);
+    ggml_tensor* f = ln(ctx, yt, w((p + ".norm2.weight").c_str()),
+                        w((p + ".norm2.bias").c_str()), 1e-6f);
+    f = lin(ctx, f, w((p + ".mlp.layers.0.weight").c_str()),
+            w((p + ".mlp.layers.0.bias").c_str()));
+    f = ggml_gelu(ctx, f);
+    f = lin(ctx, f, w((p + ".mlp.layers.1.weight").c_str()),
+            w((p + ".mlp.layers.1.bias").c_str()));
+    // mlp out {odim,Ho*Ho,1} channel-fastest -> spatial via permute+cont
+    f = ggml_reshape_3d(ctx, f, odim, Ho, Ho);
+    f = ggml_cont(ctx, ggml_permute(ctx, f, 2, 0, 1, 3));  // {Ho,Ho,odim,1}
+    y = ggml_add(ctx, y, f);
+    dbg(y, "p4_mm_blk" + std::to_string(idx));   // {Ho,Ho,odim,1}
+    return y;
+}
+
+bool VGGTRuntime::Pi4Impl::build_graph_mm() {
+    mmictx = ggml_init({ggml_tensor_overhead() * 32, nullptr, true});
+    if (!mmictx) return false;
+    mm_img = ggml_new_tensor_4d(mmictx, GGML_TYPE_F32, 1024, 1024, 3, 1);
+    mm_mtok = ggml_new_tensor_3d(mmictx, GGML_TYPE_F32, C, P, 1);
+    mm_pos = ggml_new_tensor_4d(mmictx, GGML_TYPE_F32, 256, 256, 96, 1);
+    // sentinel zero row must cover the widest block dim (768 at stage 3);
+    // each block views its first `dim` columns (a {384,1} buffer tripped
+    // the view bounds assert at blk15)
+    mm_zero = ggml_new_tensor_2d(mmictx, GGML_TYPE_F32, 768, 1);
+    ggml_tensor* ptab[4] = {mm_pa, mm_pb, mm_pc, mm_pd};
+    ggml_tensor* utab[5] = {mm_ua0, mm_ua, mm_ub, mm_uc, mm_ud};
+    for (int i = 0; i < 4; i++) {
+        ptab[i] = ggml_new_tensor_1d(mmictx, GGML_TYPE_I32, mm_pidx[i].size());
+        ggml_set_input(ptab[i]);
+    }
+    for (int i = 0; i < 5; i++) {
+        utab[i] = ggml_new_tensor_1d(mmictx, GGML_TYPE_I32, mm_uidx[i].size());
+        ggml_set_input(utab[i]);
+    }
+    mm_pa = ptab[0]; mm_pb = ptab[1]; mm_pc = ptab[2]; mm_pd = ptab[3];
+    mm_ua0 = utab[0]; mm_ua = utab[1]; mm_ub = utab[2];
+    mm_uc = utab[3]; mm_ud = utab[4];
+    ggml_set_input(mm_img); ggml_set_input(mm_mtok);
+    ggml_set_input(mm_pos); ggml_set_input(mm_zero);
+
+    mmctx = ggml_init({ggml_tensor_overhead() * 2048, nullptr, true});
+    if (!mmctx) return false;
+    ggml_context* ctx = mmctx;
+    auto dbg = [&](ggml_tensor* t, const char* nm) {
+#ifdef MAPGGML_ENABLE_DUMP
+        if (MAP_DUMP_ACTIVE()) {
+            ggml_set_output(t);
+            mm_dbg.push_back(t);
+            mm_dbg_names.push_back(nm);
+        }
+#else
+        (void)t; (void)nm;
+#endif
+    };
+    // patch embed conv7 s4 p3 + static pos (bicubic + window tile)
+    ggml_tensor* x = conv_2d_f32(ctx, w("mmask.encoder.patch_embed.weight"),
+                                 mm_img, 4, 4, 3, 3);
+    x = ggml_add(ctx, x, bias4(ctx, w("mmask.encoder.patch_embed.bias"), 96));
+    x = ggml_add(ctx, x, mm_pos);                  // {256,256,96,1}
+    dbg(x, "p4_mm_x0");
+    // 16 Hiera blocks; window = (8,4,14,7)[stage] picked BEFORE the stage
+    // increment, so block 14 still uses win 14 (its ds output unpartitions
+    // at win 7). Globals at 7/10/13; downsamples at 1/3/14.
+    ggml_tensor* pyr[4] = {};
+    int dim = 96, nheads = 1, Hg = 256;
+    for (int i = 0; i < 16; i++) {
+        int win = i <= 1 ? 8 : i <= 3 ? 4 : i <= 14 ? 14 : 7;
+        if (i == 7 || i == 10 || i == 13) win = 0;
+        const bool ds = i == 1 || i == 3 || i == 14;
+        const int odim = ds ? dim * 2 : dim;
+        if (ds) nheads *= 2;
+        ggml_tensor* pidx = i <= 1 ? mm_pa : i <= 3 ? mm_pb
+                          : i <= 14 ? mm_pc : mm_pd;
+        ggml_tensor* uidx = i == 0 ? mm_ua0 : (i == 1 || i == 2) ? mm_ua
+                          : i == 3 ? mm_ub : i <= 13 ? mm_uc : mm_ud;
+        const int Ho = ds ? Hg / 2 : Hg;
+        x = hiera_block(ctx, x, i, dim, odim, nheads, win, ds, pidx, uidx, Ho);
+        if (i == 0) pyr[0] = x;        // {256,256,96}
+        if (i == 2) pyr[1] = x;        // {128,128,192}
+        if (i == 13) pyr[2] = x;       // {64,64,384}
+        if (i == 15) pyr[3] = x;       // {32,32,768}
+        dim = odim; Hg = Ho;
+    }
+    // FPN: lateral 1x1 to 256ch; official merges top-down ONLY at index 2
+    // (index 3 has previous=None), middle/fine are pure laterals
+    ggml_tensor* fpn[4] = {};
+    ggml_tensor* prev = nullptr;
+    for (int i = 3; i >= 0; i--) {
+        ggml_tensor* lat = conv1x1_p(ctx, pyr[i],
+            "mmask.encoder.fpn." + std::to_string(3 - i));
+        if (prev && i == 2) {
+            prev = ggml_interpolate(ctx, prev, lat->ne[0], lat->ne[1],
+                                    lat->ne[2], 1, GGML_SCALE_MODE_NEAREST);
+            lat = ggml_add(ctx, lat, prev);
+        }
+        fpn[i] = lat; prev = lat;
+    }
+    ggml_tensor* fine = fpn[0];     // {256,256,256,1}
+    ggml_tensor* middle = fpn[1];   // {128,128,256,1}
+    ggml_tensor* coarse = fpn[2];   // {64,64,256,1}
+    dbg(fine, "p4_mm_fine"); dbg(middle, "p4_mm_middle");
+    dbg(coarse, "p4_mm_coarse");
+    // motion projection: LN(1024, eps 1e-5 torch default) + Linear -> 256,
+    // token grid {Wp,Hp} bilinear-upsampled to the coarse FPN size
+    ggml_tensor* mt = ln(ctx, mm_mtok,
+        w("mmask.motion_projection.0.weight"),
+        w("mmask.motion_projection.0.bias"), 1e-5f);
+    mt = lin(ctx, mt, w("mmask.motion_projection.1.weight"),
+             w("mmask.motion_projection.1.bias"));      // {256,P,1}
+    dbg(mt, "p4_mm_mproj");
+    // {256,P,1} channel-fastest -> spatial {Wp,Hp,256,1} via permute+cont
+    mt = ggml_reshape_3d(ctx, mt, 256, Wp, Hp);
+    mt = ggml_cont(ctx, ggml_permute(ctx, mt, 2, 0, 1, 3));
+    mt = ggml_interpolate(ctx, mt, coarse->ne[0], coarse->ne[1], 256, 1,
+                          GGML_SCALE_MODE_BILINEAR);
+    ggml_tensor* feat = conv1x1_p(ctx,
+        ggml_concat(ctx, mt, coarse, 2), "mmask.fusion");
+    dbg(feat, "p4_mm_fusion");
+    // residual: GN(32,256,eps 1e-5)+affine -> GELU -> conv3x3, twice, +x
+    auto gnc = [&](ggml_tensor* a, const char* gn, const char* cv) {
+        a = ggml_group_norm(ctx, a, 32, 1e-5f);
+        a = ggml_mul(ctx, a, ggml_reshape_4d(ctx,
+            w((std::string(gn) + ".weight").c_str()), 1, 1, 256, 1));
+        a = ggml_add(ctx, a, bias4(ctx,
+            w((std::string(gn) + ".bias").c_str()), 256));
+        a = ggml_gelu(ctx, a);
+        a = conv_2d_f32(ctx, w((std::string(cv) + ".weight").c_str()),
+                        a, 1, 1, 1, 1);
+        return ggml_add(ctx, a, bias4(ctx,
+            w((std::string(cv) + ".bias").c_str()), 256));
+    };
+    ggml_tensor* r = gnc(feat, "mmask.residual.0", "mmask.residual.2");
+    r = gnc(r, "mmask.residual.3", "mmask.residual.5");
+    dbg(r, "p4_mm_res");
+    feat = ggml_add(ctx, feat, r);
+    // upscaling (official order, motion.py L233-240): the skip add comes
+    // BEFORE the norm/activation — ConvT0+b + conv_s1(middle) ->
+    // ChannelLN(64,1e-6) -> GELU -> ConvT3+b + conv_s0(fine) -> GELU
+    feat = ggml_add(ctx, ggml_conv_transpose_2d_p0(ctx,
+        w("mmask.output_upscaling.0.weight"), feat, 2),
+        bias4(ctx, w("mmask.output_upscaling.0.bias"), 64));
+    dbg(feat, "p4_mm_up0");
+    ggml_tensor* s1 = conv1x1_p(ctx, middle, "mmask.conv_s1");
+    dbg(s1, "p4_mm_s1");
+    feat = ggml_add(ctx, feat, s1);
+    const int64_t u1 = feat->ne[0];
+    feat = ggml_reshape_3d(ctx,
+        ggml_cont(ctx, ggml_permute(ctx, feat, 1, 2, 0, 3)), 64, u1 * u1, 1);
+    feat = ln(ctx, feat, w("mmask.output_upscaling.1.weight"),
+              w("mmask.output_upscaling.1.bias"), 1e-6f);
+    // {64,u1*u1,1} channel-fastest -> spatial via permute+cont
+    feat = ggml_reshape_3d(ctx, feat, 64, u1, u1);
+    feat = ggml_cont(ctx, ggml_permute(ctx, feat, 2, 0, 1, 3));  // {u1,u1,64,1}
+    dbg(feat, "p4_mm_up1");
+    feat = ggml_gelu(ctx, feat);
+    feat = ggml_add(ctx, ggml_conv_transpose_2d_p0(ctx,
+        w("mmask.output_upscaling.3.weight"), feat, 2),
+        bias4(ctx, w("mmask.output_upscaling.3.bias"), 32));
+    dbg(feat, "p4_mm_up3");
+    ggml_tensor* s0 = conv1x1_p(ctx, fine, "mmask.conv_s0");
+    dbg(s0, "p4_mm_s0");
+    feat = ggml_add(ctx, feat, s0);
+    feat = ggml_gelu(ctx, feat);
+    ggml_tensor* logits = conv1x1_p(ctx, feat, "mmask.output");
+    dbg(logits, "p4_mm_logits");                   // {256,256,1,1}
+    // official: bilinear align_corners=False to the ORIGINAL (H,W); the
+    // upsample-only resize makes antialias=True == plain bilinear
+    mm_out = ggml_interpolate(ctx, logits, W, H, 1, 1,
+                              GGML_SCALE_MODE_BILINEAR);
+    ggml_set_output(mm_out);
+    graph_mm = ggml_new_graph_custom(ctx, 2048, false);
+#ifdef MAPGGML_ENABLE_DUMP
+    // expand the debug nodes FIRST so they enter the graph as LEAFS
+    // (gallocr gives leafs dedicated buffers; mid-chain intermediates
+    // share scratch that later blocks overwrite — the 16-block single
+    // compute clobbered the early dumps into a phantom "unpartition
+    // bug"; expanding them after mm_out is a no-op, visit_parents
+    // short-circuits on already-visited nodes; pitfall #8 variant)
+    if (MAP_DUMP_ACTIVE())
+        for (ggml_tensor* t : mm_dbg)
+            ggml_build_forward_expand(graph_mm, t);
+#endif
+    ggml_build_forward_expand(graph_mm, mm_out);
+    mmalloc = ggml_gallocr_new(ggml_backend_get_default_buffer_type(be.handle));
+    mmibuf = ggml_backend_alloc_ctx_tensors(mmictx, be.handle);
+    if (!mmibuf) return false;
+    std::vector<float> z768(768, 0.0f);
+    ggml_backend_tensor_set(mm_zero, z768.data(), 0, z768.size() * 4);
+    ggml_backend_tensor_set(mm_pos, mm_pos_rows.data(), 0,
+                            mm_pos_rows.size() * 4);
+    for (int i = 0; i < 4; i++)
+        ggml_backend_tensor_set(ptab[i], mm_pidx[i].data(), 0,
+                                mm_pidx[i].size() * sizeof(int32_t));
+    for (int i = 0; i < 5; i++)
+        ggml_backend_tensor_set(utab[i], mm_uidx[i].data(), 0,
+                                mm_uidx[i].size() * sizeof(int32_t));
+    if (!ggml_gallocr_alloc_graph(mmalloc, graph_mm)) {
+        log_error("pi4: motion-mask graph allocation failed");
+        return false;
+    }
+    log_info("pi4: motion-mask graph built (%d nodes)",
+             ggml_graph_n_nodes(graph_mm));
+    return true;
+}
+
+// Per-frame driver: host bilinear resize to 1024 (upsample only — the
+// official antialias flag is a no-op for scale>=1), upload, compute, read
+// the logits back and sigmoid into the prediction contract; then the
+// official lift_tracks as pure host post-processing (bilinear-sample the
+// METRIC world points at the track coords; NaN outside the frame).
+bool VGGTRuntime::Pi4Impl::run_mmask(const float* imgs, VGGTOutputs& out) {
+    if (H > 1024 || W > 1024) {
+        log_error("pi4: motion mask needs H,W <= 1024 (antialias downsample "
+                  "not ported); got %dx%d", H, W);
+        return false;
+    }
+#ifdef MAPGGML_ENABLE_DUMP
+    auto p4_dump = [&](const void* data, size_t nbytes,
+                       const std::string& name) {
+        FILE* fp = fopen((std::string(MAP_DUMP_DIR()) + "/" + name + ".bin").c_str(),
+                         "wb");
+        if (fp) { fwrite(data, 1, nbytes, fp); fclose(fp); }
+    };
+#endif
+    const int R = 1024;
+    const float mean[3] = {m->meta.img_mean[0], m->meta.img_mean[1],
+                           m->meta.img_mean[2]};
+    const float dev[3] = {m->meta.img_std[0], m->meta.img_std[1],
+                          m->meta.img_std[2]};
+    std::vector<float> rgb((size_t)R * R * 3);
+    std::vector<float> logits((size_t)W * H);
+    out.dynamic_mask.resize((size_t)S * H * W);
+    for (int s = 0; s < S; s++) {
+        // imgs {W,H,3,S}: flat = x + W*(y + H*(c + 3*s)); official clamps
+        // the un-normalized rgb to [0,1] before the resize
+        for (int c = 0; c < 3; c++) {
+            const float* src = imgs + ((size_t)c * H * W + (size_t)s * 3 * H * W);
+            for (int y = 0; y < R; y++) {
+                const float sy = (y + 0.5f) * H / R - 0.5f;
+                int y0 = (int)std::floor(sy);
+                const float fy = sy - y0;
+                y0 = std::min(H - 1, std::max(0, y0));
+                const int y1 = std::min(H - 1, y0 + 1);
+                for (int x = 0; x < R; x++) {
+                    const float sx = (x + 0.5f) * W / R - 0.5f;
+                    int x0 = (int)std::floor(sx);
+                    const float fx = sx - x0;
+                    x0 = std::min(W - 1, std::max(0, x0));
+                    const int x1 = std::min(W - 1, x0 + 1);
+                    auto cl = [&](int yy, int xx) {
+                        return std::min(1.0f, std::max(0.0f,
+                            src[(size_t)yy * W + xx]));
+                    };
+                    const float v = (1 - fy) * ((1 - fx) * cl(y0, x0) +
+                                                fx * cl(y0, x1)) +
+                                    fy * ((1 - fx) * cl(y1, x0) +
+                                          fx * cl(y1, x1));
+                    rgb[(size_t)x + R * (y + R * c)] = (v - mean[c]) / dev[c];
+                }
+            }
+        }
+        ggml_backend_tensor_set(mm_img, rgb.data(), 0, rgb.size() * 4);
+        ggml_backend_tensor_set(mm_mtok,
+            out.motion_tokens.data() + (size_t)s * C * P, 0,
+            (size_t)C * P * 4);
+        ggml_backend_graph_compute(be.handle, graph_mm);
+        ggml_backend_tensor_get(mm_out, logits.data(), 0, logits.size() * 4);
+        for (size_t p = 0; p < logits.size(); p++)
+            out.dynamic_mask[(size_t)s * H * W + p] =
+                1.0f / (1.0f + std::exp(-logits[p]));
+#ifdef MAPGGML_ENABLE_DUMP
+        if (MAP_DUMP_ACTIVE()) {
+            p4_dump(rgb.data(), rgb.size() * 4,
+                    "p4_mm_rgb1024_f" + std::to_string(s));
+            for (size_t i = 0; i < mm_dbg.size(); i++) {
+                std::vector<float> tmp(ggml_nelements(mm_dbg[i]));
+                ggml_backend_tensor_get(mm_dbg[i], tmp.data(), 0,
+                                        tmp.size() * 4);
+                p4_dump(tmp.data(), tmp.size() * 4,
+                        mm_dbg_names[i] + "_f" + std::to_string(s));
+            }
+        }
+#endif
+    }
+    // lift_tracks: grid_sample(local_points, (tracks+0.5)*2/size-1, False)
+    // unnormalizes to src = tracks EXACTLY; world = (R@p + t)*scale is the
+    // already-assembled metric world_points (bilinear is linear, so
+    // sampling metric points == scaling sampled native points).
+    out.tracks_3d.assign((size_t)S * H * W * 3,
+                         std::numeric_limits<float>::quiet_NaN());
+    const size_t plane = (size_t)H * W;
+    for (int s = 0; s < S; s++)
+        for (int y = 0; y < H; y++)
+            for (int x = 0; x < W; x++) {
+                const size_t p = (size_t)y * W + x;
+                const float tx = out.tracks[((size_t)s * plane + p) * 2];
+                const float ty = out.tracks[((size_t)s * plane + p) * 2 + 1];
+                if (tx < 0 || tx > W - 1 || ty < 0 || ty > H - 1) continue;
+                int x0 = (int)std::floor(tx), y0 = (int)std::floor(ty);
+                const float fx = tx - x0, fy = ty - y0;
+                x0 = std::min(W - 1, std::max(0, x0));
+                y0 = std::min(H - 1, std::max(0, y0));
+                const int x1 = std::min(W - 1, x0 + 1);
+                const int y1 = std::min(H - 1, y0 + 1);
+                const float* wp = out.world_points.data() + (size_t)s * plane * 3;
+                for (int c = 0; c < 3; c++) {
+                    const float v =
+                        (1 - fy) * ((1 - fx) * wp[((size_t)y0 * W + x0) * 3 + c] +
+                                    fx * wp[((size_t)y0 * W + x1) * 3 + c]) +
+                        fy * ((1 - fx) * wp[((size_t)y1 * W + x0) * 3 + c] +
+                              fx * wp[((size_t)y1 * W + x1) * 3 + c]);
+                    out.tracks_3d[((size_t)s * plane + p) * 3 + c] = v;
+                }
+            }
+    return true;
+}
+
+bool VGGTRuntime::Pi4Impl::run(const float* imgs, VGGTOutputs& out) {
+    if (!graph || !graph_a) return false;
+    const auto now = []() { return std::chrono::steady_clock::now(); };
+    const auto msb = [](std::chrono::steady_clock::time_point a,
+                        std::chrono::steady_clock::time_point b) {
+        return std::chrono::duration<double, std::milli>(b - a).count();
+    };
+#ifdef MAPGGML_ENABLE_DUMP
+    auto p4_dump = [&](const void* data, size_t nbytes,
+                       const std::string& name) {
+        FILE* fp = fopen((std::string(MAP_DUMP_DIR()) + "/" + name + ".bin").c_str(),
+                         "wb");
+        if (fp) { fwrite(data, 1, nbytes, fp); fclose(fp); }
+    };
+#endif
+    out.timing_ms["build_graphs"] = build_ms + build_ms_a + build_ms_b;
+    const auto t0 = now();
+    ggml_backend_tensor_set(in_images, imgs, 0,
+                            (size_t)S * 3 * H * W * sizeof(float));
+    ggml_backend_graph_compute(be.handle, graph);
+    const auto t1 = now();
+    out.timing_ms["stage1_backbone"] = msb(t0, t1);
+    if (!f16w_snap.empty()) {
+        size_t bad = 0;
+        for (const auto& [t, off] : f16w_off) {
+            const size_t nb = ggml_nbytes(t);
+            std::vector<uint8_t> got(nb);
+            ggml_backend_tensor_get(t, got.data(), 0, nb);
+            if (memcmp(got.data(), f16w_snap.data() + off, nb)) {
+                bad++;
+                if (bad <= 5) log_error("pi4: post-inference weight %s changed", t->name);
+            }
+        }
+        log_info("pi4: F16W post-inference verify: %zu/%zu weights changed", bad, f16w_off.size());
+        f16w_snap.clear();
+        f16w_off.clear();
+    }
+#ifdef MAPGGML_ENABLE_DUMP
+    // dump main-graph debug nodes IMMEDIATELY after stage 1, before any
+    // other graph runs (decisive against scratch-buffer reuse artifacts).
+    // Type-aware read: under dec16 the decoder taps are F16 nodes — reading
+    // nelements*4 bytes from an F16 tensor trips the nbytes assert (latent
+    // since lev8; the probe then ran with MAPGGML_NO_DEC16=1).
+    for (size_t i = 0; i < dbg_nodes.size(); i++) {
+        ggml_tensor* t = dbg_nodes[i];
+        const size_t ne = (size_t)ggml_nelements(t);
+        std::vector<float> tmp(ne);
+        if (t->type == GGML_TYPE_F16) {
+            std::vector<ggml_fp16_t> h(ne);
+            ggml_backend_tensor_get(t, h.data(), 0, ne * sizeof(ggml_fp16_t));
+            for (size_t j = 0; j < ne; j++) tmp[j] = ggml_fp16_to_fp32(h[j]);
+        } else {
+            GGML_ASSERT(t->type == GGML_TYPE_F32);
+            ggml_backend_tensor_get(t, tmp.data(), 0, ne * sizeof(float));
+        }
+        FILE* fp = fopen(dbg_names[i].c_str(), "wb");
+        if (fp) { fwrite(tmp.data(), 4, tmp.size(), fp); fclose(fp); }
+    }
+#endif
+
+    // main-graph outputs
+    const auto tg0 = now();
+    out.pose_raw.resize((size_t)12 * S);
+    ggml_backend_tensor_get(out_pose_raw4, out.pose_raw.data(), 0,
+                            (size_t)12 * S * sizeof(float));
+    float scale = 0.0f;
+    ggml_backend_tensor_get(out_scale, &scale, 0, sizeof(float));
+    out.metric_scale = scale;
+    // lev18a: with zc() the tokens stay on device (graph A gathers them out
+    // of out_geom); only the dump build still wants a host copy
+    const bool zc_on = zc();
+    std::vector<float> tok;
+#ifdef MAPGGML_ENABLE_DUMP
+    const bool want_tok = !zc_on || MAP_DUMP_ACTIVE();
+#else
+    const bool want_tok = !zc_on;
+#endif
+    if (want_tok) {
+        tok.resize((size_t)C * P * S);
+        ggml_backend_tensor_get(out_geom, tok.data(), 0,
+                                (size_t)C * P * S * sizeof(float));
+    }
+    out.timing_ms["glue_main_get"] = msb(tg0, now());   // lev18 glue split
+#ifdef MAPGGML_ENABLE_DUMP
+    if (MAP_DUMP_ACTIVE())
+        p4_dump(tok.data(), tok.size() * sizeof(float), "p4_out_geom");
+#endif
+    if (out_motion) {
+        out.motion_tokens.resize((size_t)C * P * S);
+        ggml_backend_tensor_get(out_motion, out.motion_tokens.data(), 0,
+                                out.motion_tokens.size() * sizeof(float));
+#ifdef MAPGGML_ENABLE_DUMP
+        if (MAP_DUMP_ACTIVE())
+            p4_dump(out.motion_tokens.data(),
+                    out.motion_tokens.size() * sizeof(float),
+                    "p4_out_motion");
+#endif
+    }
+    if (opts.tracking && out_motion) {
+        const auto tt = now();
+        if (!run_tracker(out)) return false;
+        out.timing_ms["stage4_tracking"] = msb(tt, now());
+    }
+
+    // metric contract (mapanything precedent): translations and points are
+    // emitted METRIC; .scale.bin keeps the factor
+    out.camera_poses.assign((size_t)16 * S, 0.0f);
+    for (int s = 0; s < S; s++) {
+        float pose16[16];
+        pi3_svd_pose(&out.pose_raw[(size_t)12 * s], pose16);
+        pose16[3] *= scale;
+        pose16[7] *= scale;
+        pose16[11] *= scale;
+        for (int i = 0; i < 16; i++)
+            out.camera_poses[(size_t)16 * s + i] = pose16[i];
+    }
+
+    out.local_points.assign((size_t)S * H * W * 3, 0.0f);
+    out.conf.assign((size_t)S * H * W, 0.0f);
+    std::vector<float> raysld((size_t)W * H * 3), confp((size_t)W * H);
+    if (!zc_on) host_cond.resize((size_t)Wp * Hp * 512);
+    std::vector<float>& cond = host_cond;
+    std::vector<float> ld(N0), rx(N0), ry(N0);
+    std::vector<float> res((size_t)N0);   // graph-B residual (reused across iterations)
+    double ms_a = 0.0, ms_b = 0.0;
+    double ms_up = 0.0, ms_get = 0.0;  // refiner overhead breakdown
+    double ms_slots = 0.0, ms_fill = 0.0;            // host-idx sub-breakdown
+    int vk_dev_iters = 0;  // S5: refiner iterations served by the device index path
+    ms_up_cond = 0.0;
+    ms_idx_bins = ms_idx_lvl0 = ms_idx_pool = ms_vk_fill = 0.0;
+    ms_fill_pool = ms_fill_conv0 = ms_fill_convp = ms_fill_up = ms_fill_feat =
+        0.0;
+    double glue_a_set = 0.0, glue_a_get = 0.0, glue_split = 0.0,
+           glue_math = 0.0, glue_pts = 0.0;              // lev18 glue split
+    double glue_d = 0.0, glue_d_get = 0.0;              // lev20 graph-D split
+    // lev20: the device glue serves this run unless a device index path fails
+    // mid-frame (the host loop then takes over with materialized copies)
+    bool dg = dg_on;
+    const bool dg_epi = dg_on && epi();   // lev21: epilogue on graph B, no graph D
+    std::vector<float> dbuf(dg_on && !dg_epi ? (size_t)4 * N0 : 0);  // graph-D readback
+    // per-run accounting (build_ms_b used to accumulate over every run and
+    // report the init-time rebuild in each steady-state sample)
+    build_ms_b = 0.0;
+    (void)vk_dev_iters;
+    const float kLnMin = std::log(1e-6f);
+    for (int s = 0; s < S; s++) {
+        // graph A: point head pyramid + conf + condition
+        const auto tio0 = now();
+        if (zc_on) {
+            // lev18a: select the frame slice on device (rows s*P + [0..P))
+            ggml_backend_tensor_set(a_idx, a_idx_host.data() + (size_t)s * P, 0,
+                                    (size_t)P * sizeof(int));
+        } else {
+            ggml_backend_tensor_set(a_tok, tok.data() + (size_t)s * C * P, 0,
+                                    (size_t)C * P * sizeof(float));
+        }
+        glue_a_set += msb(tio0, now());
+        const auto ta = now();
+        ggml_backend_graph_compute(be.handle, graph_a);
+        ms_a += msb(ta, now());
+        const auto tg1 = now();
+        if (!dg) {   // lev20: with the device glue nothing is read back here
+            ggml_backend_tensor_get(a_rays_ld, raysld.data(), 0,
+                                    (size_t)W * H * 3 * sizeof(float));
+            ggml_backend_tensor_get(a_conf, confp.data(), 0,
+                                    (size_t)W * H * sizeof(float));
+            if (!zc_on)
+                ggml_backend_tensor_get(a_cond, cond.data(), 0,
+                                        (size_t)Wp * Hp * 512 * sizeof(float));
+        }
+        glue_a_get += msb(tg1, now());
+        const auto tsplit = now();
+        if (!dg) {
+// lev18b: element-wise, no cross-pixel dependence -> OpenMP keeps it
+// bit-exact (same scalar std::exp per element, static partition).
+#pragma omp parallel for schedule(static) if(omp_glue())
+            for (int n = 0; n < N0; n++) {
+                const int h = n / W, w2 = n % W;
+                rx[n] = raysld[(size_t)w2 + (size_t)W * h];
+                ry[n] = raysld[(size_t)w2 + (size_t)W * h + (size_t)W * H];
+                ld[n] = raysld[(size_t)w2 + (size_t)W * h + (size_t)2 * W * H];
+                // conf probabilities live at the pixel grid (sigmoid of logits)
+                out.conf[(size_t)s * H * W + n] =
+                    1.0f / (1.0f + std::exp(-confp[(size_t)w2 + (size_t)W * h]));
+            }
+        }
+        glue_split += msb(tsplit, now());
+#ifdef MAP_USE_CUDA
+        gidx.xy_valid = false;  // lev19: new view -> rx/ry must re-upload
+#endif
+#ifdef MAPGGML_ENABLE_DUMP
+        if (MAP_DUMP_ACTIVE()) {
+            p4_dump(raysld.data(), raysld.size() * sizeof(float),
+                    "p4_phead_f" + std::to_string(s) + "_coords");
+            p4_dump(confp.data(), confp.size() * sizeof(float),
+                    "p4_pconf_f" + std::to_string(s));
+            std::vector<float> rays2((size_t)N0 * 2);
+            for (int n = 0; n < N0; n++) {
+                rays2[(size_t)n * 2] = rx[n];
+                rays2[(size_t)n * 2 + 1] = ry[n];
+            }
+            p4_dump(rays2.data(), rays2.size() * sizeof(float),
+                    "p4_ref_f" + std::to_string(s) + "_rays_in");
+        }
+#endif
+        // b_cond upload happens inside upload_refiner_indices (the tensor
+        // only exists once graph B has been (re)built for this frame)
+        // coarse depth (official: exp -> clamp_min(1e-6) -> log) then 3
+        // refiner iterations, each with freshly built host connectivity
+        const auto tmath0 = now();
+        if (!dg) {   // lev20: C0 in graph A did this on device
+#pragma omp parallel for schedule(static) if(omp_glue())
+            for (int n = 0; n < N0; n++) {
+                float d = std::exp(ld[n]);
+                if (d < 1e-6f) d = 1e-6f;
+                ld[n] = std::log(d);
+            }
+        }
+        glue_math += msb(tmath0, now());
+        (void)kLnMin;
+#ifdef MAPGGML_ENABLE_DUMP
+        if (MAP_DUMP_ACTIVE())
+            p4_dump(ld.data(), ld.size() * sizeof(float),
+                    "p4_ref_f" + std::to_string(s) + "_logdepth_in");
+#endif
+        for (int iter = 0; iter < 3; iter++) {
+            const auto ti = now();
+#ifdef MAP_USE_VULKAN
+            // lev14 Gap1 S5: device bins + 4-level chain, the host only reads
+            // back {bmin, bmax} and 4 x n_alive. An unusable device path
+            // (alloc failure / corrupt reduction) falls back to the host.
+            bool vkdev = vk_idx_enabled();
+            bool slots_ok = vkdev && vk_refiner_slots(ld);
+            if (!slots_ok) vkdev = false;  // host fallback
+            if (!vkdev && dg) {
+                // lev20: the host loop takes over from the device state
+                if (!dg_host_fallback(ld, rx, ry, raysld, confp, s, out))
+                    return false;
+                dg = false;
+            }
+#else
+            const bool vkdev = false;
+            bool slots_ok = false;
+#endif
+            if (!vkdev) {
+#ifdef MAP_USE_CUDA
+                if (gpu_idx_enabled()) slots_ok = gpu_refiner_slots(ld, rx, ry);
+                else
+#endif
+                slots_ok = build_refiner_slots(ld);
+            }
+            if (!slots_ok) return false;
+            ms_slots += msb(ti, now());
+            // Rebuild only when an active set EXCEEDS capacity (the refiner
+            // active sets shrink across iterations, so one static graph with
+            // 10% headroom is reused; unused slots are sentinel-padded).
+            // lev12-D: MAPGGML_GB_HEADROOM overrides the 1.1 growth factor
+            // (f16 depth jitter spreads voxels -> n_alive overshoots the
+            // 10% margin -> per-iter rebuilds, §5.17); MAPGGML_GB_TRACE=1
+            // prints the per-iter n_alive/capacity trajectory.
+            static const float gb_headroom = []() {
+                const char* e = getenv("MAPGGML_GB_HEADROOM");
+                return e ? atof(e) : 1.1f;
+            }();
+            static const bool gb_trace = getenv("MAPGGML_GB_TRACE") != nullptr;
+            static const int gb_align = []() {
+                const char* e = getenv("MAPGGML_GB_ALIGN");
+                return e ? atoi(e) : 128;
+            }();
+            bool need = !graph_b;
+            for (int l = 1; l < 5 && !need; l++)
+                need = n_alive[l] > gb_caps[l];
+            if (gb_trace)
+                fprintf(stderr, "[gb] f%d it%d need=%d alive=%d,%d,%d,%d "
+                        "caps=%d,%d,%d,%d\n", s, iter, (int)need,
+                        n_alive[1], n_alive[2], n_alive[3], n_alive[4],
+                        gb_caps[1], gb_caps[2], gb_caps[3], gb_caps[4]);
+            if (need) {
+                const auto tb0 = now();
+                for (int l = 1; l < 5; l++) {
+                    int cap = (int)(n_alive[l] * gb_headroom) + 1;
+                    // lev20: round the gathered levels' capacity up to a
+                    // multiple of gb_align (sentinel padding is free). The
+                    // f16 MUL_MATs over the slot axis run one GEMM per
+                    // (level, weight): an odd cap (n_alive*1.1+1 is odd by
+                    // construction ~50% of the time) costs up to +68% on
+                    // that GEMM on Vulkan (m=128 n=28881 k=3456: 1.76 ms vs
+                    // n=28928: 1.04 ms) -- a pre-existing alignment lottery.
+                    // MEASURED (teaser 512x512 S=2 f16, quiet, 2 runs each):
+                    //   Vulkan  raw cap 171.6 ms (stage3 76.1) | 64: 160.9
+                    //           128: 153.5 (stage3 57.8) | 256: 153.6
+                    //   CUDA    raw 159.6 | 64: 159.6 | 128: 160.0 | 256: 160.0
+                    // -> 128 (the 256 slower tier of the level-2 slot GEMM
+                    // goes away), CUDA neutral. Padding is <= 0.4% of the
+                    // slots. MAPGGML_GB_ALIGN=<k> / 0 overrides (A/B ctrl).
+                    if (gb_align > 1) cap = ((cap + gb_align - 1) / gb_align) * gb_align;
+                    gb_caps[l] = std::max(gb_caps[l], cap);
+                }
+                gb_caps[0] = N0;
+                free_graph_b();
+                if (!build_graph_b()) return false;
+                build_ms_b += msb(tb0, now());
+#ifdef MAP_USE_VULKAN
+                // the chain stamped the pool-member sentinels with the
+                // PRE-rebuild gb_caps; the gathered levels' zero row now sits
+                // at the NEW capacity, so restamp (chain only: bins and zdom
+                // are capacity-independent; n_alive is unchanged).
+                if (vkdev && !vk_refiner_chain()) {
+                    vkdev = false;
+                    if (dg && !dg_host_fallback(ld, rx, ry, raysld, confp, s, out))
+                        return false;
+                    dg = false;
+                    if (!build_refiner_slots(ld)) return false;
+                }
+#endif
+            }
+            // b_cond is frame-invariant: upload at iter 0, or whenever the
+            // graph was just rebuilt (fresh tensor needs fresh data)
+            if (!zc_on && (iter == 0 || need)) upload_cond();
+#ifdef MAP_USE_VULKAN
+            // lev14 Gap1 S1 (patch 0016): shadow-verify the device bins
+            // against the host slots phase (debug only). Runs after the
+            // capacity decision like every other probe of the iteration.
+            if (vk_bins_probe()) vk_bins_shadow(ld);
+#endif
+            // index fill AFTER the capacity decision: sentinels must point
+            // at the finalized capacity's zero row (index gb_caps[l])
+            const auto tf = now();
+            if (vkdev) {
+                // S5: every graph-B index input is written on device
+#ifdef MAP_USE_VULKAN
+                vk_refiner_fill();
+                vk_dev_iters++;
+#else
+                return false;  // unreachable: vkdev is false here
+#endif
+            } else {
+#ifdef MAP_USE_CUDA
+                if (gpu_idx_enabled()) gpu_refiner_fill();
+                else
+#endif
+                { if (!fill_refiner_indices(ld, rx, ry)) return false; }
+            }
+            ms_fill += msb(tf, now());
+#ifdef MAP_USE_VULKAN
+            // lev14 Gap1 S3 (patch 0018): shadow-verify the device 4-level
+            // pool CHAIN against the host slot tables / per-level pool_cnt /
+            // pool member indices (debug only). Runs AFTER
+            // fill_refiner_indices: the member comparison reads THIS
+            // iteration's ref_pidx[l] of every level.
+            if (vk_pool_probe()) vk_pool_shadow(ld);
+            // S4: device fill of the graph-B index inputs vs the host arrays
+            // (debug only; consumes the chain run right above)
+            if (vk_fill_probe()) vk_fill_shadow(ld);
+#endif
+            const auto tu = now();
+            if (!vkdev) {
+#ifdef MAP_USE_CUDA
+                if (!gpu_idx_enabled())
+#endif
+                upload_refiner_indices();
+            }
+            ms_up += msb(tu, now());
+            const auto tb = now();
+            ggml_backend_graph_compute(be.handle, graph_b);
+            ms_b += msb(tb, now());
+            const auto tg = now();
+            if (!dg) {   // lev20: C1 in graph B applied the residual on device
+                ggml_backend_tensor_get(b_residual, res.data(), 0,
+                                         (size_t)N0 * sizeof(float));
+                ms_get += msb(tg, now());
+#ifdef MAPGGML_ENABLE_DUMP
+                if (MAP_DUMP_ACTIVE())
+                    p4_dump(res.data(), res.size() * sizeof(float),
+                            "p4_ref_f" + std::to_string(s) + "_iter" +
+                            std::to_string(iter) + "_residual");
+#endif
+                for (int n = 0; n < N0; n++) ld[n] += res[n];
+#ifdef MAPGGML_ENABLE_DUMP
+                if (MAP_DUMP_ACTIVE())
+                    p4_dump(ld.data(), ld.size() * sizeof(float),
+                            "p4_ref_f" + std::to_string(s) + "_iter" +
+                            std::to_string(iter) + "_logdepth");
+#endif
+            }
+        }
+        // local points = [rays*depth | depth] (camera z = depth), metric
+        const auto tpts = now();
+        if (dg && dg_epi) {
+            // lev21: graph B's tail already emitted the final layouts; two
+            // readbacks straight into the output vectors, no host scatter.
+            // LAYOUT: d_lp {3,N0} flat 3n + c == local_points[s] (n = w + W*h);
+            // d_cf {1,N0} flat n == conf[s].
+            ggml_backend_tensor_get(d_lp,
+                                    out.local_points.data() + (size_t)s * H * W * 3,
+                                    0, (size_t)3 * N0 * sizeof(float));
+            ggml_backend_tensor_get(d_cf, out.conf.data() + (size_t)s * H * W,
+                                    0, (size_t)N0 * sizeof(float));
+            glue_d_get += msb(tpts, now());
+        } else if (dg) {
+            // lev20: one graph-D launch + ONE readback per view. LAYOUT:
+            // d_out {4, N0} = concat of the four {1, N0} rows along ne0, so
+            // the flat readback is PIXEL-INTERLEAVED: [x_n, y_n, z_n, c_n]
+            // at 4n + c (ne0 fastest). local_points takes the first three
+            // verbatim (same [x,y,z] interleave, torch (H,W,3) C-order), conf
+            // is pixel-major.
+            ggml_backend_graph_compute(be.handle, graph_d);
+            glue_d += msb(tpts, now());
+            const auto tdg = now();
+            ggml_backend_tensor_get(d_out, dbuf.data(), 0,
+                                    (size_t)4 * N0 * sizeof(float));
+            glue_d_get += msb(tdg, now());
+#pragma omp parallel for schedule(static) if(omp_glue())
+            for (int n = 0; n < N0; n++) {
+                memcpy(&out.local_points[((size_t)s * H * W + n) * 3],
+                       &dbuf[(size_t)n * 4], 3 * sizeof(float));
+                out.conf[(size_t)s * H * W + n] = dbuf[(size_t)n * 4 + 3];
+            }
+        } else {
+#pragma omp parallel for schedule(static) if(omp_glue())
+            for (int n = 0; n < N0; n++) {
+                const float dpt = std::exp(ld[n]);
+                const size_t o = ((size_t)s * H * W + n) * 3;
+                out.local_points[o + 0] = rx[n] * dpt * scale;
+                out.local_points[o + 1] = ry[n] * dpt * scale;
+                out.local_points[o + 2] = dpt * scale;
+            }
+        }
+        glue_pts += msb(tpts, now());
+    }
+    out.timing_ms["stage2_point_head"] = ms_a;
+    out.timing_ms["stage3_refiner"] = ms_b;
+    out.timing_ms["glue_a_set"] = glue_a_set;
+    out.timing_ms["glue_a_get"] = glue_a_get;
+    out.timing_ms["glue_split"] = glue_split;
+    out.timing_ms["glue_math"] = glue_math;
+    out.timing_ms["glue_pts"] = glue_pts;
+    out.timing_ms["glue_d"] = glue_d;        // lev20 graph-D compute + readback
+    out.timing_ms["glue_d_get"] = glue_d_get;
+    out.timing_ms["refiner_build_b"] = build_ms_b;
+    out.timing_ms["refiner_host_idx"] = ms_slots + ms_fill;
+    out.timing_ms["refiner_idx_slots"] = ms_slots;
+    out.timing_ms["refiner_idx_fill"] = ms_fill;
+    out.timing_ms["refiner_idx_bins"] = ms_idx_bins;
+    out.timing_ms["refiner_idx_lvl0"] = ms_idx_lvl0;
+    out.timing_ms["refiner_idx_pool"] = ms_idx_pool;
+    out.timing_ms["refiner_fill_pool"] = ms_fill_pool;
+    out.timing_ms["refiner_fill_conv0"] = ms_fill_conv0;
+    out.timing_ms["refiner_fill_convp"] = ms_fill_convp;
+    out.timing_ms["refiner_fill_up"] = ms_fill_up;
+    out.timing_ms["refiner_fill_feat"] = ms_fill_feat;
+    out.timing_ms["refiner_upload"] = ms_up;
+    out.timing_ms["refiner_upload_cond"] = ms_up_cond;
+    out.timing_ms["refiner_get"] = ms_get;
+#ifdef MAP_USE_VULKAN
+    // debug probe only: device pool-chain wall time (upload + bins + fence +
+    // 4-level chain + readback), summed over the refiner iterations
+    if (vk_pool_probe()) out.timing_ms["refiner_vk_chain_probe"] = vkpool.ms;
+    // S4 debug probe only: device fill wall time, summed over the iterations
+    if (vk_fill_probe()) out.timing_ms["refiner_vk_fill_probe"] = vkpool.ms_fill;
+    // S5: refiner iterations served by the device index path (S * 3 = all)
+    // and its phase split (refiner_idx_bins / refiner_idx_pool / fill)
+    out.timing_ms["refiner_vk_idx_iters"] = (double)vk_dev_iters;
+#ifdef MAP_USE_VULKAN
+    out.timing_ms["refiner_vk_fill"] = ms_vk_fill;
+#endif
+#endif
+
+    // global points: metric camera_poses @ homogenize(metric local_points)
+    out.world_points.assign((size_t)S * H * W * 3, 0.0f);
+#pragma omp parallel for schedule(static) if(omp_glue())
+    for (int sh = 0; sh < S * H; sh++) {
+        const int s = sh / H, h = sh % H;
+        const float* R = &out.camera_poses[(size_t)16 * s];
+        for (int w2 = 0; w2 < W; w2++) {
+            const size_t o = (((size_t)s * H + h) * W + w2) * 3;
+            const float x = out.local_points[o];
+            const float y = out.local_points[o + 1];
+            const float z = out.local_points[o + 2];
+            for (int r = 0; r < 3; r++)
+                out.world_points[o + r] = R[r * 4 + 0] * x +
+                                          R[r * 4 + 1] * y +
+                                          R[r * 4 + 2] * z + R[r * 4 + 3];
+        }
+    }
+    // motion mask + lift_tracks need the FINAL metric world points, so they
+    // run after the geometry assembly (tracking-only, zero default overhead)
+    if (opts.tracking && graph_mm) {
+        const auto tm = now();
+        if (!run_mmask(imgs, out)) return false;
+        out.timing_ms["stage5_mmask"] = msb(tm, now());
+    }
+    out.timing_ms["inference_total"] = msb(t0, now());
+    out.out_h = H;
+    out.out_w = W;
+#ifdef MAPGGML_ENABLE_DUMP
+    // late re-dump: same type-aware read as the post-stage-1 loop (F16
+    // taps under dec16 would trip the nbytes assert with a blind f32 read)
+    for (size_t i = 0; i < dbg_nodes.size(); i++) {
+        ggml_tensor* t = dbg_nodes[i];
+        const size_t ne = (size_t)ggml_nelements(t);
+        std::vector<float> tmp(ne);
+        if (t->type == GGML_TYPE_F16) {
+            std::vector<ggml_fp16_t> h(ne);
+            ggml_backend_tensor_get(t, h.data(), 0, ne * sizeof(ggml_fp16_t));
+            for (size_t j = 0; j < ne; j++) tmp[j] = ggml_fp16_to_fp32(h[j]);
+        } else {
+            GGML_ASSERT(t->type == GGML_TYPE_F32);
+            ggml_backend_tensor_get(t, tmp.data(), 0, ne * sizeof(float));
+        }
+        FILE* fp = fopen(dbg_names[i].c_str(), "wb");
+        if (fp) { fwrite(tmp.data(), 4, tmp.size(), fp); fclose(fp); }
+    }
+#endif
+    return true;
+}
+
+static RegisterBuilder g_reg_pi4(
+    "pi4", [] {
+        return std::unique_ptr<IGraphBuilder>(new VGGTRuntime::Pi4Impl());
     });
 
 std::unique_ptr<IGraphBuilder> create_builder(const std::string& arch) {

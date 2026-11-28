@@ -23,7 +23,7 @@ Official reference (vggt-omega-src/reproduction.md, MapAnything Dense-N-View
 ETH3D, averaged over 2-100 input views, retrained checkpoint):
   AUC 79.533665 | ATE 0.009985055 | Point Abs 0.026264634 | Depth Abs 0.020428510
 
-Usage (PYTHONPATH=/tmp/torch_cuda_lib:<repo>):
+Usage (PYTHONPATH=<repo>; python = a CUDA-torch env, e.g. ~/anaconda3/envs/python3.13/bin/python):
   python3 scripts/bench_official_eth3d.py \
       --data-root <...>/eth3d --metadata-dir <...>/metadata \
       [--cli build-cuda/bin/vggt-cli --gguf models/gguf/vggt-omega-1b-512-f16.gguf] \
@@ -274,6 +274,51 @@ class Pi3XLocalWrapper:
                 for v in range(n_views)]
 
 
+class Pi4LocalWrapper:
+    """Official yyfz233/Pi4 torch side for --arch pi4.  The official forward
+    returns NATIVE-scale local_points/points/camera_poses plus the exp'd
+    metric_scale (the multiplication happens in save_visualization, not in
+    forward); the benchmark contract expects METRIC outputs like pi3x, so
+    local_points/points/cam_trans are multiplied by the factor here.  Images
+    stay [0,1]: pi4.forward applies the ImageNet constants internally."""
+
+    def __init__(self, ckpt):
+        sys.path.insert(0, str(CPP / "third_party" / "pi4-src"))
+        from vggt_omega.utils.rotation import mat_to_quat
+        from pi4 import Pi4
+        self.model = Pi4.from_pretrained(str(ckpt)).cuda().eval()
+        self._mat_to_quat = mat_to_quat
+
+    @torch.no_grad()
+    def __call__(self, batch):
+        imgs = torch.stack([v["img"] for v in batch], dim=1).cuda()
+        preds = self.model(imgs)
+        ms = preds["metric_scale"].float().reshape(-1)      # (B,) factor
+        ext = preds["camera_poses"].clone()                 # native c2w
+        ext[..., :3, 3] = ext[..., :3, 3] * ms[:, None, None]
+        cam_trans = ext[..., :3, 3]
+        cam_quats = self._mat_to_quat(ext[..., :3, :3])
+        pts3d_cam = preds["local_points"] * ms[:, None, None, None, None]
+        # the official forward returns NO world points (save_visualization
+        # lifts them) — build the benchmark's pts3d with the METRIC poses
+        pts3d = torch.einsum("bsij,bshwj->bshwi",
+                             ext[:, :, :3, :3], pts3d_cam) \
+            + ext[:, :, :3, 3][:, :, None, None]
+        dal = torch.norm(pts3d_cam, dim=-1, keepdim=True)
+        rays = pts3d_cam / dal
+        msf = ms.cuda()
+        n_views = ext.shape[1]
+        return [{"pts3d": pts3d[:, v],
+                 "pts3d_cam": pts3d_cam[:, v],
+                 "ray_directions": rays[:, v],
+                 "depth_along_ray": dal[:, v],
+                 "cam_trans": cam_trans[:, v],
+                 "cam_quats": cam_quats[:, v],
+                 "conf": preds["confidence"][:, v],
+                 "metric_scaling_factor": msf}
+                for v in range(n_views)]
+
+
 def procrustes_rigid(src, dst):
     """Closed-form rigid alignment (Horn): R,t minimizing
     sum_i || R x_i + t - y_i ||^2 for the known pixel-grid correspondences
@@ -421,7 +466,7 @@ def cpp_predictions(views, args):
                     encoding="utf-8", errors="replace")
         if proc.returncode != 0:
             raise RuntimeError(f"CLI failed:\n{proc.stderr[-800:]}")
-        if args.arch in ("pi3", "pi3x"):
+        if args.arch in ("pi3", "pi3x", "pi4"):
             ext = torch.from_numpy(
                 np.fromfile(f"{prefix}.pose.bin", dtype=np.float32)
                 .reshape(S, 4, 4)).unsqueeze(0).cuda()
@@ -436,7 +481,7 @@ def cpp_predictions(views, args):
                 .reshape(S, H, W, 3)).unsqueeze(0).cuda()
             scale = (float(np.fromfile(f"{prefix}.scale.bin",
                                        dtype=np.float32)[0])
-                     if args.arch == "pi3x" else None)
+                     if args.arch in ("pi3x", "pi4") else None)
         elif args.arch == "mapanything":
             ext = torch.from_numpy(
                 np.fromfile(f"{prefix}.pose.bin", dtype=np.float32)
@@ -466,7 +511,7 @@ def cpp_predictions(views, args):
                 np.fromfile(f"{prefix}.depth_conf.bin", dtype=np.float32)
                 .reshape(S, H, W)).unsqueeze(0).cuda()
 
-    if args.arch in ("pi3", "pi3x"):
+    if args.arch in ("pi3", "pi3x", "pi4"):
         from vggt_omega.utils.rotation import mat_to_quat
         cam_trans = ext[..., :3, 3]
         cam_quats = mat_to_quat(ext[..., :3, :3])
@@ -513,18 +558,21 @@ def main() -> None:
     ap.add_argument("--ckpt", default=str(CPP / "models/pytorch/vggt-omega/"
                                           "vggt_omega_1b_512.pt"))
     ap.add_argument("--arch", default="vggt_omega",
-                    choices=["vggt_omega", "vggt", "pi3", "pi3x",
+                    choices=["vggt_omega", "vggt", "pi3", "pi3x", "pi4",
                              "mapanything", "dust3r"],
                     help="torch-side model; vggt = official facebook/VGGT-1B "
                          "and pi3 = official yyfz233/Pi3 (both patch 14: use "
-                         "a /14 resolution, e.g. 518x392); dust3r = official "
-                         "naver/dust3r (patch 16 pair-wise: 512x336 works, "
-                         "poses recovered by closed-form Procrustes)")
-    ap.add_argument("--vggt-src", default="/tmp/vggt-src")
+                         "a /14 resolution, e.g. 518x392); dust3r and pi4 = "
+                         "patch 16 pair-ish (512x336 works; pi4 poses come "
+                         "from the SVD head and metric_scale is reported)")
+    ap.add_argument("--vggt-src", default=str(CPP / "third_party" / "vggt-src"))
     ap.add_argument("--vggt-ckpt", default=str(CPP / "models/pytorch/"
                                                "vggt1b/model.pt"))
     ap.add_argument("--pi3-ckpt", default=str(CPP / "models/pytorch/pi3"))
     ap.add_argument("--pi3x-ckpt", default=str(CPP / "models/pytorch/pi3x"))
+    ap.add_argument("--pi4-ckpt", default=str(CPP / "models/pytorch/pi4/"
+                                              "model.safetensors"),
+                    help="--arch pi4: local safetensors checkpoint")
     ap.add_argument("--ma-ckpt", default=str(CPP / "models/pytorch/mapanything"),
                     help="--arch mapanything: local checkpoint dir (same "
                          "source the GGUF was converted from)")
@@ -562,6 +610,8 @@ def main() -> None:
             torch_model = Pi3LocalWrapper(args.pi3_ckpt)
         elif args.arch == "pi3x":
             torch_model = Pi3XLocalWrapper(args.pi3x_ckpt)
+        elif args.arch == "pi4":
+            torch_model = Pi4LocalWrapper(args.pi4_ckpt)
         elif args.arch == "mapanything":
             torch_model = MapAnythingLocalWrapper(args.ma_ckpt)
         elif args.arch == "dust3r":
@@ -667,10 +717,12 @@ def main() -> None:
     lines = ["# Official MapAnything ETH3D protocol (random-walk sampling, "
              f"seed 777, {args.num_views} views, {args.resolution}, "
              f"arch={args.arch}, torch f32 vs cpp gguf)", "",
-             f"sets evaluated: {n_sets} (10 per scene x 13 scenes)", "",
-             "Official reference (reproduction.md, retrained ckpt, 2-100 "
-             "views average): AUC 79.53 / ATE 0.009985 / Point Abs 0.026265 "
-             "/ Depth Abs 0.020429", "",
+             f"sets evaluated: {n_sets} (10 per scene x 13 scenes)", ""]
+    if args.arch == "vggt_omega":
+        lines += ["Official reference (reproduction.md, retrained ckpt, 2-100 "
+                  "views average): AUC 79.53 / ATE 0.009985 / Point Abs "
+                  "0.026265 / Depth Abs 0.020429", ""]
+    lines += [
              "| metric | " + " | ".join(agg.keys()) + " |",
              "|" + "--------|" * (len(agg) + 1)]
     for m in METRICS:

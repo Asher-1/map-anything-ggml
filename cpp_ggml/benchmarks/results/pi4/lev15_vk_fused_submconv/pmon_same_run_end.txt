@@ -1,0 +1,7 @@
+# gpu         pid   type     sm    mem    enc    dec    jpg    ofa    command 
+# Idx           #    C/G      %      %      %      %      %      %    name 
+    0       2725     G      -      -      -      -      -      -    Xorg           
+    0       2911     G     93     40      -      -      -      -    gnome-shell    
+    0       5139     G      -      -      -      -      -      -    chrome --type=g
+    0    2343685     G      -      -      -      -      -      -    radium --crashp
+    0    2460996     G      -      -      -      -      -      -    Qoder --gpu-pre

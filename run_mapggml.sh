@@ -2,7 +2,7 @@
 # =============================================================================
 # run_mapggml.sh — multi-model pure C++ (ggml) inference, one-click launcher
 #   supported: vggt-omega (512/416/text), vggt-1b, pi3, pi3x, mapanything,
-#              dust3r
+#              dust3r, pi4 (4D geometry + metric scale + tracking)
 #
 # MODEL SELECTION GUIDE (accuracy measured on the official MapAnything
 # ETH3D protocol, 130 sets, seed 777 — see
@@ -21,6 +21,8 @@
 #               whole family, and the lowest CPU latency.
 #   pi3x        Balanced alternative to vggt-omega with a published paper
 #               protocol; pi3/vggt-1b are kept for lineage/comparison.
+#   pi4         4D scene geometry with METRIC scale + point tracking
+#               (--tracking: tracks/visibility/conf/dynamic_mask/tracks_3d).
 #
 # Subcommands:
 #   demo    download -> convert -> build -> infer, end to end (newcomers:
@@ -42,15 +44,19 @@
 #   --jobs N                               parallel build jobs (default nproc)
 #   --models LIST                          model aliases, space/comma separated:
 #                                          512 416 text        (vggt-omega variants)
-#                                          vggt-1b pi3 pi3x mapanything dust3r
+#                                          vggt-1b pi3 pi3x mapanything dust3r pi4
 #                                          or "all" (= every model above)
 #                                          (default 512 = vggt-omega, the
 #                                          most accurate model)
-#   --quants LIST                          quants: f16,q8_0,f32,q6_K,q5_K or all
-#                                          (default f16; all = f16 q8_0 f32 — the
+#   --quants LIST                          quants: f16,q8_0,q6_K,q5_K or all
+#                                          (default f16; all = f16 q8_0 — the
 #                                          common tiers; each model also has ONE
 #                                          measured K tier: q6_K for omega/pi3x/
-#                                          mapanything/dust3r, q5_K for pi3/vggt-1b)
+#                                          dust3r, q5_K for pi3/mapanything;
+#                                          pi4/vggt-1b stop at q8_0 — pi4 q6_K
+#                                          and vggt-1b q5_K were retired
+#                                          2026-11-28, HF included, like
+#                                          every f32 GGUF)
 #   --dry-run                              print the commands without running
 #
 # infer/demo extra parameters:
@@ -65,6 +71,8 @@
 #   --repeats N / --warmup N               in-process repeated inference (activates
 #                                          CUDA graph replay; the last run's
 #                                          outputs are written)
+#   --tracking                             pi4 only: also run the tracking heads;
+#                                          pi4-viewer picks the bins up automatically
 #
 # gate extra: --H/--W/--S (default follows the model resolution), --skip-torch
 #             (reuse an existing reference; without it the torch reference is
@@ -95,11 +103,12 @@ DEBUG_DUMP=OFF
 SKIP_TORCH=0
 REGEN_REF=0
 DRY_RUN=0
+TRACKING=0
 # Optional extra PYTHONPATH for the torch-reference steps (gate); honored but
 # never required — the spy scripts self-locate their model sources.
 MAPGGML_PYTHONPATH="${MAPGGML_PYTHONPATH:-}"
 
-usage() { sed -n '3,52p' "$0" | sed 's/^# \{0,1\}//'; }
+usage() { sed -n '3,54p' "$0" | sed 's/^# \{0,1\}//'; }
 
 # ----------------------------- argument parsing ------------------------------
 while [[ $# -gt 0 ]]; do
@@ -122,6 +131,7 @@ while [[ $# -gt 0 ]]; do
     --regen-ref) REGEN_REF=1; shift;;
     --debug-dump) DEBUG_DUMP=ON; shift;;
     --dry-run) DRY_RUN=1; shift;;
+    --tracking) TRACKING=1; shift;;
     -h|--help) usage; exit 0;;
     *) echo "unknown argument: $1 (see --help)"; exit 1;;
   esac
@@ -144,7 +154,7 @@ info() { echo "[run_mapggml] $*"; }
 #              +conf+points(+scale))
 #   ckpt_rel= path under cpp_ggml/models/pytorch/ (what download fetches)
 #   res     = default inference resolution (also the parity-frame resolution)
-ALL_MODELS="512 416 text vggt-1b pi3 pi3x mapanything dust3r"
+ALL_MODELS="512 416 text vggt-1b pi3 pi3x mapanything dust3r pi4"
 model_info() {
   case "$1" in
     512|omega512)        echo "vggt_omega vggt-omega/vggt_omega_1b_512.pt convert_vggt_omega_to_gguf.py vggt-omega-1b-512 512";;
@@ -155,6 +165,7 @@ model_info() {
     pi3x)                echo "pi3x pi3x/model.safetensors convert_pi3x_to_gguf.py pi3x 518";;
     ma|mapanything)      echo "mapanything mapanything/model.safetensors convert_mapanything_to_gguf.py mapanything 518";;
     dust3r)              echo "dust3r dust3r/model.safetensors convert_dust3r_to_gguf.py dust3r 512";;
+    pi4)                 echo "pi4 pi4/model.safetensors convert_pi4_to_gguf.py pi4 512";;
     *) return 1;;
   esac
 }
@@ -170,7 +181,7 @@ expand_models() {  # "all" -> every registered alias
 }
 
 expand_quants() {  # "all" -> common tiers (the per-model K tier is passed explicitly)
-  if [[ "$QUANTS" == "all" ]]; then echo "f16 q8_0 f32"; else echo "$QUANTS" | tr ',+' '  '; fi
+  if [[ "$QUANTS" == "all" ]]; then echo "f16 q8_0"; else echo "$QUANTS" | tr ',+' '  '; fi
 }
 
 detect_backend() {
@@ -239,6 +250,7 @@ check_submodules() {
   else
     case "$need" in
       vggt-src) [[ -f "$CPP/third_party/vggt-src/vggt/models/vggt.py" ]] || missing=1 ;;
+      pi4-src)  [[ -f "$CPP/third_party/pi4-src/pi4/models/pi4.py" ]] || missing=1 ;;
       *) [[ -n "$(ls -A "$CPP/third_party/$need" 2>/dev/null)" ]] || missing=1 ;;
     esac
   fi
@@ -390,11 +402,15 @@ cmd_infer() {
   local args=(--model "$gguf" --image-size "$isize" --out-prefix "$OUT_PREFIX" --timing
               --warmup "$WARMUP" --repeats "$REPEATS")
   [[ -n "${RESIZE_MODE:-}" ]] && args+=(--resize-mode "$RESIZE_MODE")
+  local family; family="$(model_field "$m0" 1)"
+  if [[ $TRACKING -eq 1 ]]; then
+    [[ "$family" == "pi4" ]] || die "--tracking is pi4-only (got: $family)"
+    args+=(--tracking)
+  fi
   local i
   for ((i=0; i<s; i++)); do args+=(--images "${IMAGES[$((i % ${#IMAGES[@]}))]}"); done
   info "inference: $cli ${args[*]}"
   run "$cli" "${args[@]}"
-  local family; family="$(model_field "$m0" 1)"
   case "$family" in
     vggt_omega|vggt)
       info "outputs: ${OUT_PREFIX}.pose.bin / .depth.bin / .depth_conf.bin / .meta.json";;
@@ -402,7 +418,8 @@ cmd_infer() {
       info "outputs: ${OUT_PREFIX}.local_points.bin / .conf.bin / .depth.bin / .points.bin / .meta.json (NO pose: dust3r has no pose head)";;
     *)
       info "outputs: ${OUT_PREFIX}.pose.bin (c2w 4x4) / .local_points.bin / .depth.bin / .conf.bin / .points.bin / .meta.json"
-      [[ -f "${OUT_PREFIX}.scale.bin" ]] && info "          + ${OUT_PREFIX}.scale.bin (metric_scaling_factor)";;
+      [[ -f "${OUT_PREFIX}.scale.bin" ]] && info "          + ${OUT_PREFIX}.scale.bin (metric_scaling_factor)"
+      [[ $TRACKING -eq 1 ]] && info "          + .tracks/.visibility/.track_conf/.dynamic_mask/.tracks_3d/.motion (tracking); pi4-viewer consumes them";;
   esac
   # Package into the official demo's predictions.npz contract (best effort;
   # the packer auto-detects the vggt vs pi3-family contract from pose.bin)
@@ -426,6 +443,14 @@ gen_torch_ref() {  # $1=family $2=ref $3=frames $4=res $5=S
           "$frames" "$res" "$res" "$s" "$ref";;
     pi3x)
       run env PYTHONPATH="${pypath}." python3 "$CPP/scripts/spy_torch_pi3x.py" \
+          "$frames" "$res" "$res" "$s" "$ref";;
+    pi4)
+      # pi4's torch side REQUIRES CUDA (the FlexGEMM sparse-conv refiner is
+      # CUDA-only); the spy script fails loudly on a CPU-only torch. Point
+      # MAPGGML_PYTHON at a CUDA-torch interpreter when `python3` is CPU-only.
+      check_submodules pi4-src
+      run env PYTHONPATH="${pypath}$CPP/third_party/pi4-src:." \
+          "${MAPGGML_PYTHON:-python3}" "$CPP/scripts/spy_torch_pi4.py" \
           "$frames" "$res" "$res" "$s" "$ref";;
     mapanything)
       run env PYTHONPATH="${pypath}." python3 "$CPP/scripts/spy_torch_mapanything.py" \
@@ -474,6 +499,7 @@ from pathlib import Path
 import numpy as np
 from PIL import Image
 tsr, frames, res, h, s = sys.argv[1], sys.argv[2], int(sys.argv[3]), int(sys.argv[4]), int(sys.argv[5])
+Path(frames).parent.mkdir(parents=True, exist_ok=True)
 img = Image.open(tsr).convert("RGB")
 w0, h0 = img.size
 ar = h0 / w0
@@ -510,6 +536,7 @@ EOF
   case "$family" in
     pi3)         ref="/tmp/mapggml/ref/pi3";;          # <ref>/pose16.bin ...
     pi3x)        ref="/tmp/mapggml/ref/pi3x/torch";;   # <ref>.pose16.bin ...
+    pi4)         ref="/tmp/mapggml/ref/pi4";;           # <ref>/pose16.bin ...
     mapanything) ref="/tmp/mapggml/ref/mapanything";;  # <ref>/pose_raw.bin ...
     dust3r)      ref="/tmp/mapggml/ref/dust3r";;       # <ref>/pts3d_view1.bin ...
     vggt)        ref="/tmp/mapggml/ref/vggt-1b";;      # <ref>.pose.bin ...
@@ -519,6 +546,7 @@ EOF
   case "$family" in
     pi3)         [[ -f "$ref/pose16.bin" ]] && have_ref=1;;
     pi3x)        [[ -f "${ref}.pose16.bin" ]] && have_ref=1;;
+    pi4)         [[ -f "$ref/pose16.bin" ]] && have_ref=1;;
     mapanything) [[ -f "$ref/pose_raw.bin" ]] && have_ref=1;;
     dust3r)      [[ -f "$ref/pts3d_view1.bin" ]] && have_ref=1;;
     vggt)        [[ -f "${ref}.pose.bin" ]] && have_ref=1;;
@@ -568,6 +596,25 @@ cmd_bench() {
 
 cmd_setup() { cmd_download; cmd_convert; }
 
+# pi4-only: export the last inference (OUT_PREFIX) into the OFFICIAL Pi4
+# viewer format (pi4_scene_v1) via scripts/export_pi4_viewer.py, then print
+# the one-liner that serves the official three.js viewer (stdlib + vendored
+# three.js, no Node). Viewing needs no GPU and no torch-CUDA.
+#   ./run_mapggml.sh pi4-viewer --images a.jpg b.jpg [--out-prefix /tmp/pi4]
+cmd_pi4_viewer() {
+  local family; family="$(model_field "$(echo "$(expand_models)" | awk '{print $1}')" 1)"
+  [[ "$family" == "pi4" ]] || die "pi4-viewer applies to the pi4 family only (got: $family)"
+  [[ ${#IMAGES[@]} -gt 0 ]] || die "pi4-viewer needs the same --images the infer run used"
+  check_python_deps
+  check_submodules pi4-src
+  run python3 "$CPP/scripts/export_pi4_viewer.py" "$OUT_PREFIX" "${IMAGES[@]}" \
+      ${VIEWER_DIR:+--viewer-dir "$VIEWER_DIR"} \
+      ${IMAGE_SIZE:+--max-size "$IMAGE_SIZE"}
+  local vdir; vdir="${VIEWER_DIR:-${OUT_PREFIX}_viewer}"
+  info "open the browser viewer:"
+  info "  python3 $CPP/third_party/pi4-src/viewer/serve.py $vdir --port 8080"
+}
+
 cmd_demo() {
   info "== 1/3 download + convert models =="
   cmd_setup
@@ -587,6 +634,7 @@ case "$CMD" in
   bench)    cmd_bench;;
   setup)    cmd_setup;;
   demo)     cmd_demo;;
+  pi4-viewer) cmd_pi4_viewer;;
   help|-h|--help) usage;;
   *) die "unknown subcommand: $CMD (see --help)";;
 esac

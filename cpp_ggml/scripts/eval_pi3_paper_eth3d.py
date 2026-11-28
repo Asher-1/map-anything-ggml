@@ -16,7 +16,7 @@ Protocol (pi3 paper, following CUT3R's mv_recon eval):
   * scenes averaged.
 
 Usage:
-  PYTHONPATH=/tmp/torch_cuda_lib:<repo> python3 scripts/eval_pi3_paper_eth3d.py \
+  PYTHONPATH=<repo> python3 scripts/eval_pi3_paper_eth3d.py \
       --data-root <...>/eth3d --side torch            # official torch pi3
   python3 scripts/eval_pi3_paper_eth3d.py --data-root <...>/eth3d \
       --side cpp --cli build-cuda/bin/vggt-cli --gguf models/gguf/pi3-f16.gguf

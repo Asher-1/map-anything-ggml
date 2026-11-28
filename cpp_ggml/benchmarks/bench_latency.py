@@ -9,7 +9,7 @@ kernel-launch overhead (~60 ms) instead of steady-state latency.
 Usage:
   python3 benchmarks/bench_latency.py \
       --cli build-cpu/bin/vggt-cli --models-dir models/gguf \
-      --model vggt-omega-1b-512 --quants "f16 q8_0 q5_K" \
+      --model vggt-omega-1b-512 --quants "f16 q8_0 q6_K" \
       --frames /tmp/vggt_smoke/frames.bin --H 512 --W 512 --S 2 \
       --repeats 5 --warmup 2 --out benchmarks/results
 """
@@ -22,13 +22,17 @@ from pathlib import Path
 import numpy as np
 
 
-def run_cli(cli, model_path, frames, H, W, S, warmup, repeats):
-    proc = subprocess.run(
-        [str(cli), "--model", str(model_path), "--bin", str(frames),
-         "--H", str(H), "--W", str(W), "--S", str(S),
-         "--out-prefix", "/tmp/mapggml_bench", "--timing",
-         "--warmup", str(warmup), "--repeats", str(repeats)],
-        capture_output=True, text=True)
+def run_cli(cli, model_path, frames, H, W, S, warmup, repeats, tracking=False,
+            f16_act=False):
+    cmd = [str(cli), "--model", str(model_path), "--bin", str(frames),
+           "--H", str(H), "--W", str(W), "--S", str(S),
+           "--out-prefix", "/tmp/mapggml_bench", "--timing",
+           "--warmup", str(warmup), "--repeats", str(repeats)]
+    if tracking:
+        cmd.append("--tracking")
+    if f16_act:
+        cmd.append("--f16-act")
+    proc = subprocess.run(cmd, capture_output=True, text=True)
     if proc.returncode != 0:
         raise RuntimeError(f"CLI failed ({proc.returncode}):\n{proc.stderr[-2000:]}")
     m = re.search(r"\{\"backend\".*\}", proc.stderr)
@@ -50,6 +54,12 @@ def main() -> None:
     ap.add_argument("--repeats", type=int, default=5)
     ap.add_argument("--warmup", type=int, default=2)
     ap.add_argument("--out", default="benchmarks/results")
+    ap.add_argument("--tracking", action="store_true",
+                    help="pi4: run the tracking heads (mdec/tracker/mmask) "
+                         "each iteration; output json gets a _tracking suffix")
+    ap.add_argument("--f16-act", action="store_true",
+                    help="pi4 CUDA/Vulkan: encoder F16-activation island "
+                         "(output json gets a _f16act suffix)")
     args = ap.parse_args()
 
     out_dir = Path(args.out)
@@ -58,7 +68,8 @@ def main() -> None:
 
     results = {"cli": str(args.cli), "model": args.model, "H": args.H,
                "W": args.W, "S": args.S, "repeats": args.repeats,
-               "warmup": args.warmup, "entries": {}}
+               "warmup": args.warmup, "tracking": args.tracking,
+               "f16_act": args.f16_act, "entries": {}}
     print(f"{'quant':8s} {'infer P50':>10s} {'P95':>10s} {'mean':>10s} "
           f"{'stage1':>10s} {'stage2':>10s}")
     for q in quants:
@@ -82,7 +93,7 @@ def main() -> None:
         # single process: warmup iterations engage CUDA graph replay, the
         # timed repeats report steady-state per-iteration latency
         t = run_cli(args.cli, gguf, frames_path, args.H, args.W, args.S,
-                    args.warmup, args.repeats)
+                    args.warmup, args.repeats, args.tracking, args.f16_act)
         timings.append(t)
         tm = t["timing_ms"]
         # the CLI only emits inference_p50/p95/mean when repeats > 1; a
@@ -111,6 +122,8 @@ def main() -> None:
               f"{entry['stage_ms']['stage2_aggregator']:>10.1f}")
 
     out_file = out_dir / (f"latency_{args.model}_{args.H}x{args.W}x{args.S}" +
+                          ("_tracking" if args.tracking else "") +
+                          ("_f16act" if args.f16_act else "") +
                           (f"_{results['entries'][next(iter(results['entries']))]['backend']}"
                            if results['entries'] else "") + ".json")
     out_file.write_text(json.dumps(results, indent=2))

@@ -4,7 +4,9 @@
 # Apply the in-tree ggml integration patches to third_party/ggml, in sorted
 # order. Idempotent: a patch whose resulting files are already present (i.e.
 # `git apply --check` fails with "already exists") is treated as applied and
-# skipped. Zero patches is a valid configuration.
+# skipped. Zero patches is a valid configuration. Only top-level *.patch
+# files are applied (subdirectories such as the per-lever archive are ignored).
+# Stack layout and the old-number -> new-patch map: ../ggml-patches/README.md.
 #
 # Usage:
 #   bash scripts/apply_ggml_patches.sh
@@ -45,6 +47,19 @@ for PATCH in "${PATCHES[@]}"; do
     PATCH_NAME="$(basename "${PATCH}")"
     if git apply --check --reverse "${PATCH}" >/dev/null 2>&1; then
         echo "patch already applied (reverse-check ok): ${PATCH_NAME}"
+        continue
+    fi
+    # A later patch may have edited lines this one introduced (historical
+    # example: old 0011 reworked 0005's group_norm F16 branch; ids now
+    # archived): the reverse-check then fails
+    # even though the patch IS applied. If the forward check also fails,
+    # the content is present-but-superseded — skip instead of re-applying
+    # (--3way would conflict or duplicate). Fresh worktrees always pass
+    # the forward check for unapplied patches; the full-stack replay
+    # verification (temp worktree from HEAD, --3way per patch, byte-cmp)
+    # is the authoritative check that the set reproduces the worktree.
+    if ! git apply --check "${PATCH}" >/dev/null 2>&1; then
+        echo "patch applied, superseded by later patches (fwd+rev checks fail): ${PATCH_NAME}"
         continue
     fi
     if git apply --3way "${PATCH}" >"/tmp/ggml-patch-${PATCH_NAME}.log" 2>&1; then

@@ -1,0 +1,17 @@
+=== set 0: torch msf 5.74887  cpp scale 5.81301  (ratio +1.01116)
+torch native ext t: [0.1143 0.5785 0.4882 0.4269 0.7973 0.4061]   cpp ext t/scale: [0.112  0.5784 0.4894 0.4221 0.7967 0.4088]
+ view0: |local_points| median torch 1.28457 cpp 7.44000; cpp z median 6.37481  depth.bin median 6.37481  torch z median 1.10176
+        per-pixel cpp/torch |lp| ratio quantiles [1,10,50,90,99]% [5.7195 5.7663 5.7881 5.8104 5.8469]
+ view1: |local_points| median torch 1.36115 cpp 7.89871; cpp z median 6.76739  depth.bin median 6.76739  torch z median 1.16700
+        per-pixel cpp/torch |lp| ratio quantiles [1,10,50,90,99]% [5.7333 5.773  5.7903 5.8164 5.8919]
+ view0 world points.bin: median 4.42183  torch native 0.76523  torch metric 4.39922  metric/native 5.77842
+ view1 world points.bin: median 4.55653  torch native 0.78836  torch metric 4.53220  metric/native 5.77974
+=== set 50: torch msf 5.56406  cpp scale 5.61668  (ratio +1.00946)
+torch native ext t: [0.0445 0.3762 0.1408 0.4744 1.2343 0.8331]   cpp ext t/scale: [0.0431 0.3768 0.1402 0.4734 1.2366 0.833 ]
+ view0: |local_points| median torch 0.85027 cpp 4.76557; cpp z median 4.16490  depth.bin median 4.16490  torch z median 0.73974
+        per-pixel cpp/torch |lp| ratio quantiles [1,10,50,90,99]% [5.559  5.5802 5.6069 5.6405 5.664 ]
+ view1: |local_points| median torch 2.46608 cpp 13.84311; cpp z median 11.77147  depth.bin median 11.77147  torch z median 2.09622
+        per-pixel cpp/torch |lp| ratio quantiles [1,10,50,90,99]% [5.5487 5.584  5.6118 5.6214 5.6401]
+ view0 world points.bin: median 3.27119  torch native 0.57919  torch metric 3.22264  metric/native 5.64788
+ view1 world points.bin: median 8.67365  torch native 1.54642  torch metric 8.60436  metric/native 5.60886
+EXIT 0

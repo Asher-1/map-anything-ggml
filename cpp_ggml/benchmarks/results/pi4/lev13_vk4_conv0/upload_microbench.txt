@@ -1,0 +1,21 @@
+$ /tmp/upload_vk_bench   (tests/upload_vk_bench.cpp, build-vulkan libs, loaded day)
+backend: Vulkan0
+tensors=47  full=53.1 MB  prefix=50.2 MB
+device buffer host-visible: no
+47-set pageable        53.05 MB  p50    4.911 ms    10.80 GB/s
+1-set pageable         53.05 MB  p50    4.896 ms    10.84 GB/s
+47-set pinned          53.05 MB  p50    4.904 ms    10.82 GB/s
+1-set pinned           53.05 MB  p50    4.897 ms    10.83 GB/s
+47-set prefix          50.20 MB  p50    4.654 ms    10.79 GB/s
+readback feat: EXACT
+
+Sizes = teaser 512x512 S=2 GB_TRACE caps {N0=262144, 100019, 28970, 7837,
+2011}, alive {N0, 86692, 24629, 6568, 1694}; 47 tensors = 4x(8 pool idx +
+1 inv) + 5 conv idx (cap*27) + 4 up + 1 cond + 1 feat (3*N0).
+
+VERDICT: per-call overhead hypothesis FALSIFIED. 47-set == 1-set == pinned
+(4.9 ms, 10.8 GB/s ~ PCIe ceiling). The staging memcpy + fence round trip
+per ggml_vk_buffer_write_2d costs microseconds, not milliseconds. Prefix-
+only saves 5.5% of bytes (0.26 ms) — negligible. The production 43.96 ms
+refiner_upload = 6 uploads (S=2 frames x 3 iters) x ~7.3 ms, bandwidth-
+bound. The lever is BYTES, not call count -> conv0 device kernel (0014).

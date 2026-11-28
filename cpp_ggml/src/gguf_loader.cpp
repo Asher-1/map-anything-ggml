@@ -89,6 +89,23 @@ void parse_meta(const gguf_context* g, VGGTMeta& m) {
         m.num_register_tokens = 4;   // encoder DINOv2 registers
         m.head_depth = get_i32(g, (p + ".head_depth").c_str(), 5);
         read_img_norm((p + ".img_mean").c_str(), (p + ".img_std").c_str());
+    } else if (m.architecture == "pi4") {
+        // Pi4 (yyfz233, pi^4 4D geometry+motion): custom encoder, own key
+        // space. Field reuse, documented per-branch: depth = the 18 encoder
+        // blocks, aa_depth = the 16 frame/global decoder steps, head_depth
+        // = the 2 camera-head transformer blocks, num_register_tokens = the
+        // 5 ENCODER prefix tokens (the decoder adds its own 5 register
+        // tokens per frame from gdec.register_tokens).
+        m.dtype = get_str(g, "pi4.dtype", "?");
+        m.patch_size = get_i32(g, "pi4.patch_size", 16);
+        m.embed_dim = get_i32(g, "pi4.embed_dim", 1024);
+        m.depth = get_i32(g, "pi4.enc_depth", 18);
+        m.aa_depth = get_i32(g, "pi4.dec_steps", 16);
+        m.num_heads = get_i32(g, "pi4.num_heads", 16);
+        m.head_depth = get_i32(g, "pi4.head_depth", 2);
+        m.motion_steps = get_i32(g, "pi4.motion_steps", 8);
+        m.num_register_tokens = 5;
+        read_img_norm("pi4.img_mean", "pi4.img_std");
     } else if (m.architecture == "mapanything") {
         // MapAnything (facebook): dim 1536, heads 24, AAT inter-frame
         // blocks (is.*). num_register_tokens stays 0 (Ncr = 1 = the CLS

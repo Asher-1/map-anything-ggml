@@ -1,0 +1,45 @@
+== pi3 f16 build-cpu ==
+  pose16           max 0.00013  med_rel 0.00003  (gate med < 0.01)
+  local_points     max 0.00394  med_rel 0.00136  (gate med < 0.01)
+  conf             max 0.02586  med_rel 0.00276  (gate med < 0.1)
+  GATE: PASS  [pi3 f16]
+== pi3 f16 build-cuda ==
+  pose16           max 0.00128  med_rel 0.00016  (gate med < 0.01)
+  local_points     max 0.01498  med_rel 0.00113  (gate med < 0.01)
+  conf             max 0.17254  med_rel 0.01799  (gate med < 0.1)
+  GATE: PASS  [pi3 f16]
+== pi3 f16 build-vulkan ==
+  pose16           max 0.00213  med_rel 0.00034  (gate med < 0.01)
+  local_points     max 0.10512  med_rel 0.00338  (gate med < 0.01)
+  conf             max 0.41411  med_rel 0.03871  (gate med < 0.1)
+  GATE: PASS  [pi3 f16]
+== pi3 q8_0 build-cpu ==
+  pose16           max 0.00634  med_rel 0.00107  (gate med < 0.03)
+  local_points     max 0.30008  med_rel 0.00608  (gate med < 0.03)
+  conf             max 0.80970  med_rel 0.06130  (gate med < 0.3)
+  GATE: PASS  [pi3 q8_0]
+== pi3 q8_0 build-cuda ==
+  pose16           max 0.01095  med_rel 0.00151  (gate med < 0.03)
+  local_points     max 0.35443  med_rel 0.01162  (gate med < 0.03)
+  conf             max 1.58163  med_rel 0.09605  (gate med < 0.3)
+  GATE: PASS  [pi3 q8_0]
+== pi3 q8_0 build-vulkan ==
+  pose16           max 0.00748  med_rel 0.00100  (gate med < 0.03)
+  local_points     max 0.21074  med_rel 0.00558  (gate med < 0.03)
+  conf             max 0.85285  med_rel 0.04582  (gate med < 0.3)
+  GATE: PASS  [pi3 q8_0]
+== pi3 q5_K build-cpu ==
+  pose16           max 0.01724  med_rel 0.00465  (gate med < 0.06)
+  local_points     max 0.43764  med_rel 0.05739  (gate med < 0.06)
+  conf             max 2.26948  med_rel 0.23226  (gate med < 0.6)
+  GATE: PASS  [pi3 q5_K]
+== pi3 q5_K build-cuda ==
+  pose16           max 0.02548  med_rel 0.00579  (gate med < 0.06)
+  local_points     max 0.61584  med_rel 0.04780  (gate med < 0.06)
+  conf             max 2.17455  med_rel 0.30095  (gate med < 0.6)
+  GATE: PASS  [pi3 q5_K]
+== pi3 q5_K build-vulkan ==
+  pose16           max 0.01497  med_rel 0.00429  (gate med < 0.06)
+  local_points     max 0.38326  med_rel 0.05847  (gate med < 0.06)
+  conf             max 2.14596  med_rel 0.24909  (gate med < 0.6)
+  GATE: PASS  [pi3 q5_K]

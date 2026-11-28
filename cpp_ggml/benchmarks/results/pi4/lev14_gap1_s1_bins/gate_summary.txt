@@ -1,0 +1,11 @@
+[22:57:08] start kart
+[23:02:57] kart rc=0 :: MATRIX: 9/9 PASS, 0 FAIL
+[23:02:57] start kart_f16act
+[23:03:20] kart_f16act rc=0 :: MATRIX: 6/6 PASS, 0 FAIL
+[23:03:20] start teaser
+[23:08:34] teaser rc=0 :: MATRIX: 9/9 PASS, 0 FAIL
+[23:08:34] start teaser_f16act
+[23:08:55] teaser_f16act rc=0 :: MATRIX: 6/6 PASS, 0 FAIL
+[23:08:55] start fleet_vk
+[23:10:20] fleet_vk rc=0 :: MATRIX: 16/16 PASS, 0 FAIL
+ALL DONE

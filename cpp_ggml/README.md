@@ -1,6 +1,6 @@
-# cpp_ggml — six 3D-vision models in pure C++ (ggml 0.24.0)
+# cpp_ggml — seven 3D-vision models in pure C++ (ggml 0.24.0)
 
-Pure C++ ggml inference for six feed-forward 3D-vision models, with zero
+Pure C++ ggml inference for seven feed-forward 3D-vision models, with zero
 PyTorch dependency at runtime:
 
 | Model | Alias | Family / paradigm | Outputs |
@@ -9,6 +9,7 @@ PyTorch dependency at runtime:
 | [facebook/VGGT-1B](https://github.com/facebookresearch/vggt) | `vggt-1b` | vggt (N-view) | camera, depth, depth_conf, **world pointmap + conf** |
 | [yyfz/Pi3](https://github.com/yyfz/Pi3) | `pi3` | pi3 (N-view) | c2w poses, local pointmaps, conf, depth |
 | Pi3X | `pi3x` | pi3 + metric scale | + `.scale.bin` |
+| Pi4 | `pi4` | pi3 + metric + sparse depth refiner | + `.scale.bin`, `--tracking` heads (tracks, visibility, dynamic mask, 3D tracks) |
 | [facebook/map-anything](https://github.com/facebookresearch/map-anything) | `mapanything` | unified (N-view, AAT) | + rays, non-ambiguous mask, metric scale |
 | [naver/DUSt3R](https://github.com/naver/dust3r) | `dust3r` | pair-wise ancestor | two pointmaps in view1's frame, conf, depth (no pose head) |
 
@@ -17,35 +18,68 @@ ggml is pinned as a git submodule at v0.24.0 (`third_party/ggml` @
 `third_party/*-src` (reference only, for parity checks). All source-tree
 modifications to ggml travel as git patches
 (`third_party/ggml-patches/*.patch`, applied automatically by CMake at
-configure time) so a fresh clone reproduces the build exactly.
+configure time) so a fresh clone reproduces the build exactly. The stack is
+three patches — `0001-ggml-generic-kernels` (kernels every model may
+execute), `0002-ggml-pi4-refiner-and-submconv` and
+`0003-ggml-pi4-refiner-pool-and-tc-bias` (both pi4-only, CUDA-only);
+`third_party/ggml-patches/README.md`
+maps the archived per-lever patch numbers that the reports still cite.
 
 ## Model selection guide
 
-Accuracy below is the official MapAnything ETH3D protocol (130 sets, seed
-777, 2 views, two-sided vs the official PyTorch — full table in
-[FEATURE_PARITY_AUDIT.md](FEATURE_PARITY_AUDIT.md)):
+Accuracy below is cpp f16 on the official MapAnything ETH3D protocol (130
+sets, seed 777, 2 views, Wx336, 2026-11-27) — full two-sided tables in
+[models/MODEL_CARDS.md](models/MODEL_CARDS.md):
 
-| Model | pointmaps↓ | depth↓ | ATE↓ | rot°↓ | metric scale↓ | speed vs official torch |
+| Model | pointmaps↓ | depth↓ | ATE↓ | rot°↓ | metric scale↓ | speed vs official torch (CUDA P50) |
 |---|---|---|---|---|---|---|
-| **vggt-omega** (default) | **0.0302** | **0.0208** | **0.0065** | **0.56** | 0.762 | CUDA 0.87x |
-| pi3x | 0.0533 | 0.0369 | 0.0162 | 2.11 | 0.251 | CUDA 1.44-1.50x |
-| mapanything | 0.0553 | 0.0469 | 0.0124 | 0.92 | **0.162** | CUDA 1.64-2.23x |
-| pi3 | 0.0650 | 0.0485 | 0.0172 | 1.82 | 0.733 | CUDA ~1.0x |
-| vggt-1b | 0.0674 | 0.0541 | 0.0208 | 2.28 | 0.788 | CUDA 1.60-1.69x |
-| dust3r | 0.1008 | 0.1033 | 0.0509 | 2.77 | 0.897 | **CUDA 1.71-1.75x** |
+| **vggt-omega** (default) | **0.0301** | **0.0209** | **0.0066** | **0.66** | 0.762 | q8_0 0.88x (74 ms) |
+| pi4 | 0.0481 | 0.0368 | 0.0118 | 1.35 | 0.208 | q8_0 1.07x (171 ms) |
+| pi3x | 0.0535 | 0.0369 | 0.0163 | 2.16 | 0.251 | q8_0 1.39x (209 ms) |
+| mapanything | 0.0552 | 0.0469 | 0.0124 | 0.92 | **0.162** | q8_0 1.91x (130 ms, 2026-11-28 session) |
+| pi3 | 0.0695 | 0.0507 | 0.0184 | 1.34 | 0.733 | q8_0 2.06x (116 ms) |
+| vggt-1b | 0.0716 | 0.0509 | 0.0234 | 2.24 | 0.788 | q8_0 1.63x (180 ms) |
+| dust3r | 0.1009 | 0.1033 | 0.0510 | 2.75 | 0.898 | q8_0 **1.71x** (78 ms) |
 
 - **vggt-omega (default)** — best accuracy across the board; the
   256-text variant also emits language-aligned embeddings (`.text_embedding.bin`).
+- **pi4** — metric 4D geometry with point tracking (`--tracking`); the
+  smallest metric-scale GGUF (q8_0 0.89 GB).
 - **mapanything** — pick for metric scale and camera poses (metric_scale
   0.162 far ahead; also the fastest large model on CUDA).
 - **dust3r** — pick for resource-constrained devices or maximum throughput
   (pair-wise S=2 only; the family's mildest quantization degradation).
 - **pi3x** — balanced alternative with a pinned paper protocol.
 
-Every model passes the quantization x backend gate matrix over its measured
-K tier (f32/f16/q8_0 + q6_K for omega/pi3x/mapanything/dust3r, + q5_K for
-pi3/vggt-1b) x CPU/CUDA/Vulkan. Charts and per-model
-numbers: [benchmarks/README.md](benchmarks/README.md).
+Every model's f16, q8_0 and K tier passes the quantization x backend gate
+matrix on CPU/CUDA/Vulkan — **57/57 on 2026-11-28** (+ 3/3 for the
+mapanything q5_K tier added later that day) after the CPU encoder
+dequant-staging fix in `src/vggt_graph.cpp` (the three CPU cells that failed
+on 2026-11-27 — omega q8_0 depth, pi3 q5_K and pi3x q6_K local_points — now
+pass with the thresholds unchanged; root cause and the 11-27 -> 11-28 table in
+[benchmarks/results/gate_matrix.md](benchmarks/results/gate_matrix.md)).
+Each model ships ONE measured K tier (q6_K for omega/pi3x/dust3r, q5_K for
+pi3/mapanything; none below q8_0 for pi4/vggt-1b). No f32 GGUF is shipped by
+any model (all retired 2026-11-28).
+Charts and per-model numbers: [benchmarks/README.md](benchmarks/README.md).
+
+Fleet charts (all seven under one protocol; reading guide and rank tables in
+[models/MODEL_CARDS.md](models/MODEL_CARDS.md) §1.2-1.3):
+
+![fleet accuracy vs latency](https://github.com/Asher-1/map-anything-ggml/raw/main/cpp_ggml/benchmarks/charts/fleet/accuracy_vs_latency.png)
+
+![fleet speedup vs torch](https://github.com/Asher-1/map-anything-ggml/raw/main/cpp_ggml/benchmarks/charts/fleet/speedup_vs_torch.png)
+
+![fleet size vs accuracy](https://github.com/Asher-1/map-anything-ggml/raw/main/cpp_ggml/benchmarks/charts/fleet/size_vs_accuracy.png)
+
+Filled = f16, ring = the shipped K tier, line = one model (a ring around the
+dot = both tiers equally fast, as for pi4). omega leads every
+accuracy panel; omega is also the lowest absolute CUDA latency of the fleet
+(74 ms q8_0), dust3r second; pi4 trades CUDA
+latency (171 ms) for metric scale; pi3 is the
+largest speedup over its own baseline at 2.00x; omega is the only model slower
+than its own official baseline (0.82x on q6_K, 0.88x on q8_0). On CPU
+quantization does not speed anything up (q8_0 vs f16 -3.6%..+5.9%), it only shrinks the file.
 
 ## Quick start
 
@@ -136,27 +170,38 @@ Gate thresholds are calibrated per model to its own noise floor (see the
 comments in `cmp_gate_matrix.py`); all thresholds carry >= 1.7x headroom at
 f16.
 
-## Quantization matrix (vggt-omega 512x512x2, CUDA parity reference)
+## Quantization matrix (vggt-omega 512x512x2, CUDA parity med_rel; gate 2026-11-28)
 
-| Format | File size | pose max_abs | depth median_rel |
-|-------|---------|--------------|------------------|
-| f32   | 4.36 GB | 0.0014 | 0.32% |
-| f16   | 2.18 GB | 0.0234 | 0.17% |
-| q8_0  | 1.25 GB | 0.0141 | 0.82% |
-| q6_K  | 1.05 GB | 0.1160 | 0.53% |
+| Format | File size | pose med_rel | depth med_rel | gate (CPU / CUDA / Vulkan) |
+|-------|-----------|--------------|---------------|--------------------------|
+| f16 | 2.29 GB | 0.00042 | 0.00314 | PASS / PASS / PASS |
+| q8_0 | 1.32 GB | 0.00115 | 0.00802 | PASS / PASS / PASS (CPU depth 0.00544, see below) |
+| q6_K | 1.05 GB | 0.00480 | 0.01930 | PASS / PASS / PASS |
 
-\* CUDA parity on the canonical matrix frames (2026-09-30 re-run; the GPU
-f16-weight path carries slightly higher pose tail noise than q8_0 there —
-CPU casts weights to f32, see gate_matrix.md). Real-data verdict on the
-official ETH3D 130 sets: **q6_K matches torch f32 depth AbsRel exactly
-(0.020748 vs 0.020752) and beats it on ATE (0.006436 vs 0.006549)** —
-the ~1 GB sweet spot; q8_0/f16 stay <= 1% relative. q5_K was removed for
+Since 2026-10-17 F16-stored weights are staged as F32 on every backend, so
+the f16 GGUF is the accuracy tier (the f32 GGUF was retired 2026-11-28 —
+a 2x-size numeric duplicate; it was last gated on 2026-09-30: PASS on all
+three backends). Real-data
+verdict on the official ETH3D 130 sets (2026-11-27): **q6_K matches torch f32
+depth AbsRel (0.02084 vs 0.02087) and beats it on ATE (0.00655 vs 0.00657)** —
+the ~1 GB sweet spot; q8_0 stays within 1.5% relative and is the fastest
+tier (74 ms vs f16 111 ms on CUDA). The q8_0 CPU gate cell failed on the
+2026-11-27 teaser frames (depth 0.01707 vs threshold 0.015): the cause was
+ggml-cpu quantizing the ACTIVATIONS under quantized weights (Q8_0 blocks for
+q8_0, Q8_K for K-quants), not the conv routing; since 2026-11-28 the CPU
+backend stages the encoder's quantized weights as F32 at load
+(`cpu_dequant_prefixes()` in `src/vggt_graph.cpp`, `MAPGGML_CPU_NATIVE_QUANT=1`
+restores the old path) and the cell reads 0.00544. q5_K was removed for
 omega on 2026-09-30 (dominated by q6_K); pi3x and dust3r followed on
-2026-10-01, as did mapanything (q6_K wins depth/rot/pointmaps/AUC5 there).
+2026-10-01.
 The final rule is ONE measured K tier per model: pi3 keeps q5_K (its best
-depth/rot/ATE/pointmaps tier) and vggt-1b keeps q5_K (best AUC5 63.7);
-their q6_Ks were removed the same day (pi3's had no best metric, vggt-1b's
-was the weakest tier on 5 of 7 metrics).
+pointmaps/ATE/rotation tier on 2026-11-27). On 2026-11-28 the K tiers that
+were best on no headline metric were retired: **mapanything q6_K** (f16 wins
+depth/ATE/pointmaps/scale, q8_0 wins AUC@5/rotation) and **vggt-1b q5_K**
+(best pointmaps/ATE, worst depth/AUC@5/rotation) — vggt-1b now stops at
+q8_0, like pi4 (q6_K / q5_K fail the gate 0/3 each); mapanything ships q5_K instead
+(added later the same day: a size tier at 0.90 GB = 68% of q8_0, best on no
+headline metric, depth within 1.7% of f16).
 
 q4_K was removed (2026-09-18): its 4.5-bit SNR doubles the pose error vs
 q5_K while saving only 13% size — not a valid Pareto point. Per-model
@@ -203,7 +248,9 @@ identical final outputs, proving this is not a quantization issue.
   list (vggt-1b TrackHead is the next milestone candidate);
 - [benchmarks/README.md](benchmarks/README.md) — per-model charts, tables
   and the horizontal comparison;
-- [models/MODEL_CARDS.md](models/MODEL_CARDS.md) — per-model ckpt cards;
+- [models/MODEL_CARDS.md](models/MODEL_CARDS.md) — all seven models in one
+  document: ckpt, GGUF tiers and sizes, official-protocol accuracy, latency,
+  gate status and figures (mirrored as the HuggingFace model-card README);
 - [../AGENTS.md](../AGENTS.md) — extension guide for adding new models
   (ten-step checklist, iron rules, pitfalls);
 - [benchmarks/RESULTS.md](benchmarks/RESULTS.md) — historical optimization

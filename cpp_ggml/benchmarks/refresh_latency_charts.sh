@@ -3,8 +3,9 @@
 #
 # Run ONLY on an EXCLUSIVE GPU (the script hard-fails on any co-tenant:
 # a 100%-utilization neighbor once contaminated every CUDA row by 50-80%).
-# Covers the 2026-10-01 leftovers: q6_K latency bars for the four q6_K
-# models and the omega re-measurement (the 09-19 JSONs predate "opt vggt").
+# Covers all seven shipped models at their SHIPPED tiers (no f32 GGUF is
+# shipped by any model — retired 2026-11-28; the f16 GGUF stages its weights
+# as F32 at load since 2026-10-17 and is the accuracy tier, see MODEL_CARDS.md).
 #
 # Usage:
 #   bash benchmarks/refresh_latency_charts.sh            # CUDA + Vulkan
@@ -46,14 +47,21 @@ fi
 [[ -f /tmp/frames512.bin ]] || python3 -c "import numpy as np; np.random.default_rng(7).random((2,3,512,512),dtype=np.float32).tofile('/tmp/frames512.bin')"
 [[ -f /tmp/frames518.bin ]] || python3 -c "import numpy as np; np.random.default_rng(7).random((2,3,518,518),dtype=np.float32).tofile('/tmp/frames518.bin')"
 
-# stem|frames|H|W|S|results-dir  (K tier follows the 2026-10-01 assignment:
-# q6_K for omega/pi3x/mapanything/dust3r, q5_K for pi3/vggt-1b — pi3 and
-# vggt-1b need no re-measurement, their tier JSONs are already current)
+# stem|frames|H|W|S|results-dir|quants  (ONE measured K tier per model: q6_K for
+# omega/pi3x/dust3r, q5_K for pi3/mapanything; pi4/vggt-1b stop at q8_0.
+# 2026-11-28 retirement: mapanything q6_K and vggt-1b q5_K were removed
+# local + HF — their last measured rows stay in the 2026-11-27 latency
+# JSONs/reports as historical data, no longer re-measured. The same day
+# mapanything gained a q5_K tier (3/3 gate, 130-set bench within 1.7% of
+# f16 on depth / pointmaps, 0.90 GB = 68% of q8_0)
 CHUNK_DEFS=(
-  "vggt-omega-1b-512|/tmp/frames512.bin|512|512|2|vggt-omega|f16 f32 q8_0 q6_K"
-  "pi3x|/tmp/frames518.bin|518|518|2|pi3x|f16 f32 q8_0 q6_K"
-  "mapanything|/tmp/frames518.bin|518|518|2|mapanything|f16 f32 q8_0 q6_K"
-  "dust3r|/tmp/frames512.bin|512|512|2|dust3r|f16 f32 q8_0 q6_K"
+  "pi4|/tmp/frames512.bin|512|512|2|pi4|f16 q8_0"
+  "vggt-omega-1b-512|/tmp/frames512.bin|512|512|2|vggt-omega|f16 q8_0 q6_K"
+  "pi3x|/tmp/frames518.bin|518|518|2|pi3x|f16 q8_0 q6_K"
+  "mapanything|/tmp/frames518.bin|518|518|2|mapanything|f16 q8_0 q5_K"
+  "dust3r|/tmp/frames512.bin|512|512|2|dust3r|f16 q8_0 q6_K"
+  "pi3|/tmp/frames518.bin|518|518|2|pi3|f16 q8_0 q5_K"
+  "vggt-1b|/tmp/frames518.bin|518|518|2|vggt-1b|f16 q8_0"
 )
 
 measure() { # build-dir tag
@@ -77,10 +85,22 @@ if [[ $PLOTS_ONLY -eq 0 ]]; then
   fi
 fi
 
-echo "== redrawing all six models with their own gate logs =="
-for a in vggt_omega pi3 pi3x vggt mapanything dust3r; do
-  d=$([[ $a == vggt_omega ]] && echo vggt-omega || { [[ $a == vggt ]] && echo vggt-1b || echo "$a"; })
-  python3 scripts/plot_charts_model.py --arch "$a" \
-    --gate-log "benchmarks/results/$d/gate_matrix_log.txt"
+# arch|gate log - every model reads results/<model>/gate_matrix_log_2026-11-28.txt
+# (the full-fleet re-gate after the CPU encoder dequant-staging fix; the 10-01
+# gate_matrix_log.txt files are the pre-fix random-frame history)
+REDRAW=(
+  "pi4|benchmarks/results/pi4/gate_matrix_log_2026-11-28.txt"
+  "vggt_omega|benchmarks/results/vggt-omega/gate_matrix_log_2026-11-28.txt"
+  "pi3|benchmarks/results/pi3/gate_matrix_log_2026-11-28.txt"
+  "pi3x|benchmarks/results/pi3x/gate_matrix_log_2026-11-28.txt"
+  "vggt|benchmarks/results/vggt-1b/gate_matrix_log_2026-11-28.txt"
+  "mapanything|benchmarks/results/mapanything/gate_matrix_log_2026-11-28.txt"
+  "dust3r|benchmarks/results/dust3r/gate_matrix_log_2026-11-28.txt"
+)
+echo "== redrawing all seven models with their current gate logs =="
+for g in "${REDRAW[@]}"; do
+  IFS='|' read -r a log <<< "$g"
+  python3 scripts/plot_charts_model.py --arch "$a" --gate-log "$log"
 done
+python3 scripts/plot_fleet_comparison.py
 echo "DONE — charts refreshed from the shipped tiers' own gate logs."

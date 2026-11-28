@@ -24,11 +24,12 @@
 //   vggt family (vggt-omega / vggt-1b): <prefix>.pose.bin (S*9 f32,
 //     pose_enc), .depth.bin, .depth_conf.bin (+ .text_embedding.bin when
 //     the GGUF carries the omega TextAlignmentHead weights)
-//   pi3 family (pi3/pi3x/mapanything): .pose.bin = row-major c2w 4x4 stack
+//   pi3 family (pi3/pi3x/pi4/mapanything): .pose.bin = row-major c2w 4x4 stack
 //     (translation in flat 3/7/11!), .pose_raw.bin, .local_points.bin,
 //     .conf.bin, .depth.bin (= local_points camera-z, emitted for a uniform
-//     cross-family contract), .points.bin (+ mapanything: .mask.bin,
-//     .scale.bin)
+//     cross-family contract), .points.bin (+ mapanything/pi4: .mask.bin,
+//     .scale.bin — pi4 emits metric translations/points and keeps the
+//     metric_scale factor in .scale.bin, like mapanything)
 //   dust3r family (pair-wise, no pose head): .local_points.bin (both views
 //     in view1's frame), .conf.bin, .depth.bin, .points.bin
 // plus <prefix>.meta.json for every family.
@@ -210,6 +211,18 @@ int main(int argc, char** argv) {
         else if (a == "--dump-dir") ropts.dump_dir = next("--dump-dir");
         else if (a == "--dot") ropts.dot_path = next("--dot");
         else if (a == "--timing") timing = true;
+        else if (a == "--tracking") ropts.tracking = true;
+        else if (a == "--f16-act") ropts.f16_activations = true;
+        else if (a == "--query-frame")
+            ropts.query_frame = std::stoi(next("--query-frame"));
+        else if (a == "--f32-accuracy") {
+            // parity mode: exact-F32 attention + no TF32 (CUDA); the flash
+            // K/V F16 conversion otherwise seeds chaotic drift on quantized
+            // tiers through deep decoder stacks (pi4 teaser q8_0 case).
+            ropts.f32_accuracy = true;
+            set_cuda_f32_accuracy_mode();
+            set_vulkan_f32_accuracy_mode();
+        }
         else if (a == "--threads") cpu_threads = std::stoi(next("--threads"));
         else if (a == "--repeats") repeats = std::stoi(next("--repeats"));
         else if (a == "--warmup") warmup = std::stoi(next("--warmup"));
@@ -221,7 +234,8 @@ int main(int argc, char** argv) {
                     "                [--image-size 512] [--resize-mode balanced|max_size] "
                     "[--out-prefix p] "
                     "[--timing] [--warmup n] [--repeats n] [--threads n]\n"
-                    "                [--dump-dir d] [--dot graph.dot]\n");
+                    "                [--f32-accuracy] [--f16-act] [--tracking] [--query-frame n] "
+                    "[--dump-dir d] [--dot graph.dot]\n");
             return 0;
         }
         else { log_error("unknown arg: %s", a.c_str()); return 1; }
@@ -335,6 +349,25 @@ int main(int argc, char** argv) {
         if (out.metric_scale > 0.0f) {
             std::vector<float> sc{out.metric_scale};
             dump(sc, ".scale.bin");
+        }
+        // pi4 tracking (--tracking): motion-decoder patch tokens {C, P, S}
+        // ne0-fast (flat addr = c + C*(p + P*s)); the tracker/motion-mask
+        // graphs consume them in later phase-2 steps.
+        if (!out.motion_tokens.empty()) dump(out.motion_tokens, ".motion.bin");
+        // pi4 tracking head (--tracking): tracks {S,H,W,2} full-res pixel
+        // coords relative to the query frame; visibility / track_conf
+        // {S,H,W} sigmoid probabilities (official prediction convention).
+        if (!out.tracks.empty()) {
+            dump(out.tracks, ".tracks.bin");
+            dump(out.visibility, ".visibility.bin");
+            dump(out.track_conf, ".track_conf.bin");
+        }
+        // pi4 motion mask + lifted tracks (--tracking): dynamic_mask
+        // {S,H,W} sigmoid; tracks_3d {S,H,W,3} metric world points at the
+        // track coords, NaN outside the frame (official lift_tracks).
+        if (!out.dynamic_mask.empty()) {
+            dump(out.dynamic_mask, ".dynamic_mask.bin");
+            dump(out.tracks_3d, ".tracks_3d.bin");
         }
     }
 

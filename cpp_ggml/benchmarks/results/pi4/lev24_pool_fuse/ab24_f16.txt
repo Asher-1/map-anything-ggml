@@ -1,0 +1,7 @@
+tier=f16 rounds=6 (desktop load present, interleaved, alternating order)
+graph B nodes: ctl=360  pool=304  new=280
+inference_total      ctl=  162.02  pool=  154.49 ( -7.53, -4.7%)  new=  156.34 ( -5.68, -3.5%)
+stage1_backbone      ctl=   45.04  pool=   44.99 ( -0.05, -0.1%)  new=   44.14 ( -0.90, -2.0%)
+stage2_point_head    ctl=   38.94  pool=   39.31 ( +0.38, +1.0%)  new=   39.05 ( +0.11, +0.3%)
+stage3_refiner       ctl=   68.63  pool=   62.67 ( -5.97, -8.7%)  new=   63.31 ( -5.32, -7.8%)
+refiner_host_idx     ctl=    5.95  pool=    6.17 ( +0.22, +3.7%)  new=    5.88 ( -0.08, -1.3%)

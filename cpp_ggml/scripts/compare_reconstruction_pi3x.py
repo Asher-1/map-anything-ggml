@@ -16,7 +16,7 @@ Outputs (benchmarks/charts/pi3x/):
   recon_metrics_comparison.png    official ETH3D protocol bars (130-set md)
   recon_comparison.md             numeric table for this window
 
-Usage (PYTHONPATH=/tmp/torch_cuda_lib:<repo>):
+Usage (PYTHONPATH=<repo>; python = a CUDA-torch env, e.g. ~/anaconda3/envs/python3.13/bin/python):
   python3 scripts/compare_reconstruction_pi3x.py \
       --data-root <...>/eth3d --metadata-dir <...>/metadata [--scene courtyard]
 """
@@ -43,7 +43,7 @@ from eval_cpp_cli import (  # noqa: E402
 )
 from mapanything.utils.cropping import crop_resize_if_necessary  # noqa: E402
 
-QUANTS = ["f16", "q8_0", "q6_K"]  # default K tier; pi3 overrides to q5_K
+QUANTS = ["f16", "q8_0", "q6_K"]  # default K tier; pi3/mapanything override to q5_K
 
 
 @contextmanager
@@ -98,14 +98,36 @@ def run_torch_pi3x(imgs_f, arch="pi3x"):
                 res[v]["cam_trans"].float().cpu().numpy().reshape(3, 1),
             ], axis=1), [0.0, 0.0, 0.0, 1.0]]).reshape(-1)   # full 4x4 c2w,
             for v in range(S)])                              # metric trans
-        np.stack([depth, depth]).tofile(Path("_ma_torch_depth_diag.bin")
-                                        ) if False else None
-        depth.tofile(CPP / "benchmarks/charts" / "_ma_torch_depth.bin")
         del m, res
         gc.collect()
         torch.cuda.empty_cache()
         return pose, depth, pts
     sys.path.insert(0, str(CPP / "third_party" / "pi3-src"))
+    if arch == "pi4":
+        # official Pi4: forward returns NATIVE scale (multiplication happens
+        # in save_visualization) — apply metric_scale here to match the cpp
+        # METRIC contract (pose t / local_points / world points)
+        sys.path.insert(0, str(CPP / "third_party" / "pi4-src"))
+        from pi4 import Pi4
+        m = Pi4.from_pretrained(
+            str(CPP / "models/pytorch/pi4/model.safetensors"))
+        m = m.cuda().eval().requires_grad_(False)
+        with torch.inference_mode():
+            r = m(torch.from_numpy(imgs_f).unsqueeze(0).cuda())
+        ms = float(r["metric_scale"].reshape(-1)[0])
+        lp = r["local_points"][0].float().cpu().numpy() * ms    # metric
+        depth = lp[..., 2]                                       # camera z
+        pose = r["camera_poses"][0].float().cpu().numpy().copy()
+        pose = pose.reshape(len(imgs_f), 4, 4)
+        pose[:, :3, 3] *= ms                                     # metric t
+        # official forward returns NO world points (save_visualization lifts
+        # them) — build pts3d with the METRIC poses (cpp contract parity)
+        pts = np.einsum("sij,shwj->shwi", pose[:, :3, :3], lp) \
+            + pose[:, :3, 3][:, None, None]
+        del m, r
+        gc.collect()
+        torch.cuda.empty_cache()
+        return pose.reshape(len(imgs_f), 16), depth, pts
     if arch == "pi3x":
         from pi3.models.pi3x import Pi3X as Model
         ckpt = CPP / "models/pytorch/pi3x"
@@ -403,15 +425,15 @@ def main() -> None:
     ap.add_argument("--cli", default=str(CPP / "build-cuda/bin/vggt-cli"))
     ap.add_argument("--gguf-dir", default=str(CPP / "models/gguf"))
     ap.add_argument("--arch", default="pi3x",
-                    choices=["pi3", "pi3x", "mapanything", "dust3r"])
+                    choices=["pi3", "pi3x", "pi4", "mapanything", "dust3r"])
     ap.add_argument("--scene", default="")
     ap.add_argument("--views", type=int, default=2)
     ap.add_argument("--resolution", type=int, nargs=2, default=[518, 336])
     ap.add_argument("--out-dir", default="")
     ap.add_argument("--results-dir", default="")
     args = ap.parse_args()
-    if args.arch == "dust3r" and args.resolution == [518, 336]:
-        args.resolution = [512, 336]   # patch 16 (pair-wise M5)
+    if args.arch in ("dust3r", "pi4") and args.resolution == [518, 336]:
+        args.resolution = [512, 336]   # patch 16 (dust3r pair-wise; pi4)
     if not args.out_dir:
         args.out_dir = str(CPP / "benchmarks/charts" / args.arch)
     if not args.results_dir:
@@ -452,9 +474,12 @@ def main() -> None:
     preds = {"torch": depth_t}
     poses_all = {"torch": pose_t}
     pts_all = {"torch": pts_t}
-    # ONE measured K tier per model (2026-10-01): pi3 ships q5_K, the rest q6_K
-    k_tier = "q5_K" if args.arch == "pi3" else "q6_K"
-    for q in ["f16", "q8_0", k_tier]:
+    # shipped tiers beside f16: pi3 and mapanything ship q5_K; pi4 stops at q8_0
+    # (pi4 q6_K: metric-scale rel 0.12; mapanything q6_K: retired
+    # 2026-11-28 for q5_K, no headline best); the rest q6_K
+    k_tier = {"pi3": "q5_K", "pi4": "q8_0", "mapanything": "q5_K"}.get(args.arch, "q6_K")
+    quants = list(dict.fromkeys(["f16", "q8_0", k_tier]))  # k_tier may repeat
+    for q in quants:
         gguf = Path(args.gguf_dir) / f"{args.arch}-{q}.gguf"
         if not gguf.exists():
             print(f"skip {q}: {gguf.name} missing")
@@ -536,8 +561,9 @@ def main() -> None:
             rows[name]["rot_deg"] = float(np.mean([r for r, _ in rd]))
             rows[name]["trans_m"] = float(np.mean([t for _, t in rd]))
 
-    official = parse_official_md(Path(args.results_dir) /
-                                 f"bench_official_eth3d_{args.arch}.md")
+    official_md = (Path(args.results_dir) /
+                   f"bench_official_eth3d_{args.arch}.md")
+    official = parse_official_md(official_md) if official_md.exists() else {}
     if official:
         chart_metrics(official, out_dir / "recon_metrics_comparison.png")
 
