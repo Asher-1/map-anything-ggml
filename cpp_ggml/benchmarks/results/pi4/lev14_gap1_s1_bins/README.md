@@ -200,9 +200,13 @@ cell 数 == `GATE: PASS` 行数，无 `CLI FAILED`（非 0/0 空跑，pitfall #3
 **与 lev14 final gate 日志的逐字对比**（shadow 模式下指标理应不变，实测
 如此）：
 
-- pi4 四组日志与 `/tmp/l14v2_gate_*_final.log` **逐字节相同**（30 cell，
+- pi4 四组日志与 lev14 final gate 日志（归档副本：
+  `../lev14_vk5_norm_sg/gate_{kart,kart_f16act,teaser,teaser_f16act}.log`，
+  原 /tmp/l14v2_gate_*_final.log 已清理）**逐字节相同**（30 cell，
   三后端、f16/f32/q8_0 × default/f16act）；
-- fleet 18 cell 的指标正文与 `/tmp/l14v2_gate_fleet_vk2.log` 逐 cell 相同
+- fleet 18 cell 的指标正文与 final fleet Vulkan 日志（归档副本：
+  `../lev14_vk5_norm_sg/gate_fleet_vulkan.log`，原 /tmp/l14v2_gate_fleet_vk2.log
+  已清理）逐 cell 相同
   （按 cell 头解析比对；排除日志结尾 `====` 分隔线后 18/18 一致）。
 
 **fleet 口径的一个坑**（本次踩到）：`e2e_gate_matrix.sh` 的默认档位是

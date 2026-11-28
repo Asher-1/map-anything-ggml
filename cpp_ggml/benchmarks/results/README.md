@@ -176,7 +176,14 @@ Canonical current-binary files (root):
   `viewer_tracking_tracks.png` (official serve.py, no console errors)
 
 Per-lever archives, one directory per optimization lever, each with the raw
-A/B jsons, gate logs and a README stating the verdict:
+A/B jsons, gate logs and a README stating the verdict. The `/tmp/...` scratch
+paths those READMEs cite as provenance (A/B jsons, cpp/torch dumps, md5chk
+output, control binaries) were **purged on 2026-11-28**; the copies archived in
+each directory are the authoritative evidence. Still live in /tmp (gate
+dependencies, do not delete): `mapggml/ref` torch refs + test images,
+`frames512.bin` / `frames518.bin`, `pi3_spy2`, `pi3x_smoke`, `ma_spy`,
+`vggt_stages_512`, `vggt1b_torch.*`, `vggt_smoke/frames_512.bin` (regenerate
+the refs with `scripts/regen_gate_refs.sh` if they get wiped).
 
 | Directory | Lever |
 |---|---|

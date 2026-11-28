@@ -91,7 +91,8 @@ x/y 用专用外部 buffer（pitfall #16）。dump 按 tag 命名避免形状互
 
 **bit-exact：微基准 16/16（8 形状 × f32/f16）+ 单算子探针 18/18
 （3 形状 × benign/bigmean/huge × f32/f16）= 34/34 byte-identical**
-（/tmp/l14v2/mb_final/、/tmp/l14v2/adv_final/）。
+（/tmp/l14v2/mb_final/、/tmp/l14v2/adv_final/；该 scratch 已于 2026-11-28 清理，
+以本节结论为准）。
 
 ### 4.2 对抗性数据（/tmp/norm_shape_probe.cpp）
 
@@ -108,9 +109,10 @@ PROBE_DATA=bigmean（1000+base*0.01）/huge（1e4+base），f32/f16 双精度，
 ### 4.4 gate
 
 - pi4 gate **30/30**：kart 9/9 + kart f16act 6/6 + teaser 9/9 +
-  teaser f16act 6/6（/tmp/l14v2_gate_*_final.log）；
+  teaser f16act 6/6（本目录 gate_*.log 归档副本；原 /tmp/l14v2_gate_*_final.log
+  已清理）；
 - fleet Vulkan gate **18/18**（norm.comp 是共享组件，全模型重跑；
-  /tmp/l14v2_gate_fleet_vk2.log）。
+  本目录 gate_fleet_vulkan.log 归档副本，原 /tmp/l14v2_gate_fleet_vk2.log 已清理）。
 
 ### 4.5 fleet FAIL 分类与阈值重校准（cmp_gate_matrix.py）
 
