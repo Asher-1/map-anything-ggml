@@ -156,7 +156,7 @@ Same day, every f32 GGUF was retired too (omega x3, vggt-1b, pi3, pi3x,
 mapanything, dust3r, and pi4's later that day): since 2026-10-17 the runtime stages
 F16 weights as F32 at load, so the f16 GGUF is numerically the f32 model on
 every backend and the f32 files were a 2x-size duplicate. All removals are local
-(`cpp_ggml/models/gguf/`) and on HuggingFace `Asher-1/map_anything_vggt` (41 ->
+(`cpp_ggml/models/gguf/`) and on HuggingFace `Asher-1/multi_view_recon` (41 ->
 27 -> 26 -> 27 files: README, .gitattributes, 25 GGUFs = 9 stems; omega x3 x3,
 pi4 x2, vggt-1b x2, the other four stems x3). The measured tables of the retired tiers stay in
 `results/<model>/bench_official_eth3d_*_{q5_K,q6_K}.md` as the evidence for

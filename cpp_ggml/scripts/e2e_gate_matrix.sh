@@ -11,7 +11,8 @@ set -uo pipefail
 cd "$(dirname "$0")/.."
 export MAPGGML_F16ACT=${MAPGGML_F16ACT:-0}
 
-S=2   # every supported family gates at S=2 (dust3r is pair-wise)
+S=2   # default view count; every supported family gates at S=2 (dust3r is
+     # pair-wise). Monocular arches override it through VIEWS below.
 OUT=/tmp/gate_matrix/out
 mkdir -p /tmp/gate_matrix
 
@@ -35,6 +36,8 @@ declare -A GGUF=(
   [dust3r_q6_K]=models/gguf/dust3r-q6_K.gguf
   [pi4_f16]=models/gguf/pi4-f16.gguf
   [pi4_q8_0]=models/gguf/pi4-q8_0.gguf
+  [moge2_f16]=models/gguf/moge2-f16.gguf
+  [moge2_q8_0]=models/gguf/moge2-q8_0.gguf
   # Retired tiers (local + HF removed, NOT gate-covered):
   #   pi4_q6_K       metric-scale rel 0.12, pose_raw med 0.086 (5-13x floor);
   #                   re-gated 2026-11-28 on the kart frames: 0/3
@@ -51,7 +54,22 @@ declare -A GGUF=(
 # dust3r runs at 512x512 (patch 16, pair-wise); pi4 at 512 (patch 16, +1
 # base rope is resolution-agnostic); the N-view families at 518 (patch 14).
 # The cmp refs default to each arch's historical cache path.
-declare -A RES=([dust3r]=512 [vggt_omega]=512 [pi4]=512)
+declare -A RES=([dust3r]=512 [vggt_omega]=512 [pi4]=512 [moge2]=518)
+# per-arch view count. MoGe-2 is MONOCULAR: its builder hard-fails S != 1,
+# so the matrix derives a deterministic S=1 frame file (first view of the
+# S=2 matrix frames) instead of running the global S.
+declare -A VIEWS=([moge2]=1)
+# derive the S=1 frame file from the S=2 matrix frames (view 0, byte-identical
+# prefix) so the moge2 ref and the moge2 run always see the same pixels.
+derive_s1() {
+  python3 -c '
+import sys, numpy as np
+r = int(sys.argv[1]); n = 3 * r * r
+a = np.fromfile(f"/tmp/frames{r}.bin", dtype=np.float32)
+assert a.size == 2 * n, f"expected S=2 frames, got {a.size / n} views"
+a[:n].tofile(f"/tmp/frames{r}_s1.bin")
+' "$1"
+}
 # per-arch torch-ref override: the reference dump must come from the SAME
 # frames the matrix runs — pi4's matrix frames are the kart.mp4 extract
 # (/tmp/frames512.bin), NOT the launcher's teaser frames (cmp defaults to
@@ -59,8 +77,8 @@ declare -A RES=([dust3r]=512 [vggt_omega]=512 [pi4]=512)
 # pi4_kart_trk = the bf16-autocast spy WITH tracking (geometry dumps are
 # ref-vs-ref identical to pi4_kart within med 1e-4; it adds tracks_2d/
 # trk_visibility/trk_conf/dynamic_mask/tracks_3d for the p2s8 gate)
-declare -A REFS=([pi4]=/tmp/mapggml/ref/pi4_kart_trk)
-ARCHS=(${1:-vggt_omega pi3 pi3x mapanything vggt dust3r pi4})
+declare -A REFS=([pi4]=/tmp/mapggml/ref/pi4_kart_trk [moge2]=/tmp/mapggml/ref/moge2)
+ARCHS=(${1:-vggt_omega pi3 pi3x mapanything vggt dust3r pi4 moge2})
 # QUANTS is a filter: each arch runs the quants it still ships (q6_K =
 # omega/pi3x/dust3r, q5_K = pi3/mapanything; f32 is no longer shipped by any
 # arch — the f16 GGUF stages F32 weights and is the accuracy tier). The CPU
@@ -86,17 +104,22 @@ for arch in "${ARCHS[@]}"; do
       total=$((total + 1))
       echo "== $arch $q $build =="
       res="${RES[$arch]:-518}"
+      s="${VIEWS[$arch]:-$S}"
       frames=/tmp/frames${res}.bin
+      if [[ "$s" == "1" ]]; then
+        frames=/tmp/frames${res}_s1.bin
+        [[ -f "$frames" ]] || derive_s1 "$res"
+      fi
       extra=(); [[ "$arch" == "pi4" ]] && extra+=(--tracking)
       [[ "$MAPGGML_F16ACT" == "1" && "$arch" == "pi4" ]] && extra+=(--f16-act)
       if ! "$build/bin/vggt-cli" --model "$gguf" --bin "$frames" \
-           --H "$res" --W "$res" --S "$S" "${extra[@]}" \
+           --H "$res" --W "$res" --S "$s" "${extra[@]}" \
            --out-prefix "$OUT" >/dev/null 2>&1; then
         echo "  CLI FAILED"
         fails=$((fails + 1)); continue
       fi
       if ! python3 scripts/cmp_gate_matrix.py "$arch" "$OUT" "$q" \
-           "${REFS[$arch]:-}"; then
+           "${REFS[$arch]:-}" "$s" "$res" "$res"; then
         fails=$((fails + 1))
       fi
     done

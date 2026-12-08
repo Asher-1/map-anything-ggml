@@ -20,3 +20,6 @@
 [submodule "cpp_ggml/third_party/pi4-src"]
 	path = cpp_ggml/third_party/pi4-src
 	url = https://github.com/yyfz/Pi4
+[submodule "cpp_ggml/third_party/moge-src"]
+	path = cpp_ggml/third_party/moge-src
+	url = https://github.com/microsoft/MoGe.git

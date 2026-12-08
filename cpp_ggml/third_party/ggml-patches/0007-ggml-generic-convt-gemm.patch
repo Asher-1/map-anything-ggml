@@ -1,0 +1,163 @@
+diff --git a/src/ggml-cuda/conv2d-transpose.cu b/src/ggml-cuda/conv2d-transpose.cu
+--- a/src/ggml-cuda/conv2d-transpose.cu
++++ b/src/ggml-cuda/conv2d-transpose.cu
+@@ -145,6 +145,21 @@
+     const int stride       = dst->op_params[0];
+     const int batches      = input->ne[3];
+ 
++    // map-anything-ggml patch 0007: k==s==2 as 4 cuBLAS GEMMs. MAPGGML_NO_CONVT_GEMM
++    // is the A/B control arm (set-but-empty also disables, so an "on" run must
++    // UNSET it). F32 kernels stay on the ks kernel — only the F16 one is
++    // repacked, and the F32 case has no moge2/fleet consumer to pay for it.
++    // Placed after `batches` so this hunk's 3-line lead context stays clear of
++    // patch 0001's tail context in this file.
++    if (kernel->type == GGML_TYPE_F16 && stride == 2 &&
++        kernel_w == stride && kernel_h == stride &&
++        getenv("MAPGGML_NO_CONVT_GEMM") == nullptr) {
++        ggml_cuda_convt_gemm_ks(ctx, input_data, kernel_data, output_data,
++                                input_w, input_h, output_w, output_h,
++                                stride, channels_in, channels_out, batches);
++        return;
++    }
++
+     GGML_ASSERT(channels_in == kernel->ne[3]);
+     GGML_ASSERT(stride > 0);
+ 
+@@ -182,3 +197,120 @@
+             kernel_h, stride, channels_in, channels_out, batches);
+     }
+ }
++
++// ============================================================ patch 0007 ====
++// k==s==2 conv_transpose as 4 cuBLAS GEMMs.
++//
++// WHY: with k==s every output element (co, oh, ow) is fed by exactly ONE input
++// pixel, so the ks kernel degenerates into a per-output-pixel c_in-long dot
++// product: 1 thread per output element, 1024/256/128 serial iterations, both
++// operands strided by a whole plane (x by in_w*in_h, W by s*s*c_out). Measured
++// on moge2 f16 518x518 S=1 (nsys 2026-12-08): 4.24 ms over 9 instances =
++// 3.4 TFLOPS, i.e. 1/24 of what the same part reaches through cuBLAS.
++//
++// DERIVATION: oh = 2*ih+kh, ow = 2*iw+kw, phase p = kh*2+kw. Then
++//   O[co, oh, ow] = sum_ci X[ci, ih, iw] * W[co, ci, kh, kw]
++// which for a fixed p is a plain GEMM over pix = (n, ih, iw):
++//   O_p[co, pix] = sum_ci Wp[p][co, ci] * X[ci, pix]
++// X is ALREADY [Cin, NP] row-major in memory (ggml ne0=iw fastest, then ih,
++// then ci, then n), and W only needs a one-off repack to [p, Cout, Cin]
++// because its ne layout {kw, kh, Cout, Cin} interleaves the phase into the
++// fastest axis. cuBLAS sees all three row-major operands as column-major
++// transposes:
++//   O_p^T [NP, Cout] = X^T [NP, Cin] . Wp[p]^T [Cin, Cout]
++//   m = NP, n = Cout, k = Cin, all CUBLAS_OP_N, lda = NP, ldb = Cin, ldc = NP
++// A final scatter interleaves the 4 phase planes into the output layout.
++//
++// MEASURED (microbench, RTX 4090 sm_89, vs the shipped ks kernel):
++//   x{37,37,1024}  -> {74,74,256}     629.1 us ->  91.2 us  (6.90x, 31.5 TFLOPS)
++//   x{74,74,256}   -> {148,148,128}   341.8 us ->  50.5 us  (6.76x)
++//   x{148,148,128} -> {296,296,64}    386.6 us ->  66.4 us  (5.82x)
++//
++// NOT bit-exact: X is rounded to F16 before the GEMM (the ks kernel keeps it
++// F32) and cuBLAS accumulates in FP32 via CUBLAS_COMPUTE_32F. The microbench
++// measured mean rel 1.7e-3..3.2e-3 against the ks kernel; the F16 rounding
++// that im2col already performs on this very tensor downstream is of the same
++// order, so the end-to-end effect is what the gate measures, not this number.
++static __global__ void convt_gemm_repack(const half * __restrict__ W,
++                                         half * __restrict__ Wp,
++                                         int Cout, int Cin) {
++    const long i   = (long) blockIdx.x * blockDim.x + threadIdx.x;
++    const long tot = 4L * Cout * Cin;
++    if (i >= tot) return;
++    const int  p  = (int) (i / ((long) Cout * Cin));
++    const long rc = i - (long) p * Cout * Cin;
++    const int  co = (int) (rc / Cin);
++    const int  ci = (int) (rc - (long) co * Cin);
++    const int  kh = p >> 1, kw = p & 1;
++    // W ne {kw, kh, Cout, Cin}: linear = kw + 2*kh + 4*co + 4*Cout*ci
++    Wp[i] = W[kw + 2 * kh + 4 * co + (long) 4 * Cout * ci];
++}
++
++static __global__ void convt_gemm_cast(const float * __restrict__ s,
++                                       half * __restrict__ d, long n) {
++    const long i = (long) blockIdx.x * blockDim.x + threadIdx.x;
++    if (i < n) d[i] = __float2half(s[i]);
++}
++
++// O_p[p][co, pix] (F16, row-major [Cout, NP]) -> O {OW, OH, Cout, N} F32
++static __global__ void convt_gemm_scatter(const half * __restrict__ Op,
++                                          float * __restrict__ O,
++                                          int IW, int IH, int Cout, long NP) {
++    const long i   = (long) blockIdx.x * blockDim.x + threadIdx.x;
++    const long tot = 4L * Cout * NP;
++    if (i >= tot) return;
++    const int  p   = (int) (i / ((long) Cout * NP));
++    const long rc  = i - (long) p * Cout * NP;
++    const int  co  = (int) (rc / NP);
++    const int  pix = (int) (rc - (long) co * NP);
++    const int  n   = pix / (IW * IH);
++    const int  rem = pix - n * IW * IH;
++    const int  ih  = rem / IW, iw = rem - ih * IW;
++    const int  kh  = p >> 1, kw = p & 1;
++    const int  OW  = 2 * IW, OH = 2 * IH;
++    O[(2 * iw + kw) + (long) OW * (2 * ih + kh) +
++      (long) OW * OH * (co + (long) Cout * n)] = __half2float(Op[i]);
++}
++
++void ggml_cuda_convt_gemm_ks(ggml_backend_cuda_context & ctx,
++                             const float * input, const void * kernel_data,
++                             float * output,
++                             int IW, int IH, int OW, int OH,
++                             int s, int Cin, int Cout, int N) {
++    GGML_ASSERT(s == 2 && OW == 2 * IW && OH == 2 * IH);
++
++    const long NP = (long) IW * IH * N;   // GEMM m (columns of X / O_p)
++    const long nX = (long) IW * IH * Cin * N;
++    const long nW = 4L * Cout * Cin;
++    const long nO = 4L * Cout * NP;
++
++    // dedicated pool buffers: the GEMM operands must survive the whole op, and
++    // nothing here may alias a ggml leaf tensor (pitfall #16)
++    ggml_cuda_pool_alloc<half> Wp(ctx.pool());
++    ggml_cuda_pool_alloc<half> Xh(ctx.pool());
++    ggml_cuda_pool_alloc<half> Op(ctx.pool());
++    half * Wp_d = Wp.alloc(nW);
++    half * Xh_d = Xh.alloc(nX);
++    half * Op_d = Op.alloc(nO);
++
++    cudaStream_t st = ctx.stream();
++    const int B = 256;
++
++    convt_gemm_repack<<<(nW + B - 1) / B, B, 0, st>>>((const half *) kernel_data, Wp_d, Cout, Cin);
++    convt_gemm_cast  <<<(nX + B - 1) / B, B, 0, st>>>(input, Xh_d, nX);
++
++    const float alpha = 1.0f, beta = 0.0f;
++    for (int p = 0; p < 4; p++) {
++        CUBLAS_CHECK(cublasGemmEx(ctx.cublas_handle(), CUBLAS_OP_N, CUBLAS_OP_N,
++                                  (int) NP, Cout, Cin,
++                                  &alpha,
++                                  Xh_d,                               CUDA_R_16F, (int) NP,
++                                  Wp_d + (long) p * Cout * Cin,       CUDA_R_16F, Cin,
++                                  &beta,
++                                  Op_d + (long) p * Cout * NP,        CUDA_R_16F, (int) NP,
++                                  CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT));
++    }
++
++    convt_gemm_scatter<<<(nO + B - 1) / B, B, 0, st>>>(Op_d, output, IW, IH, Cout, NP);
++}
++// ======================================================= end patch 0007 ====
+diff --git a/src/ggml-cuda/conv2d-transpose.cuh b/src/ggml-cuda/conv2d-transpose.cuh
+--- a/src/ggml-cuda/conv2d-transpose.cuh
++++ b/src/ggml-cuda/conv2d-transpose.cuh
+@@ -3,3 +3,13 @@
+ #define CUDA_CONV2D_TRANSPOSE_BLOCK_SIZE 256
+ 
+ void ggml_cuda_conv_2d_transpose_p0(ggml_backend_cuda_context & ctx, ggml_tensor * dst);
++
++// map-anything-ggml patch 0007: k==s==2 conv_transpose as 4 cuBLAS GEMMs
++// (see conv2d-transpose.cu for the derivation and the measurement). Declared
++// here because the dispatch site inside ggml_cuda_conv_2d_transpose_p0 sits
++// between two patch-0001 hunks of that file.
++void ggml_cuda_convt_gemm_ks(ggml_backend_cuda_context & ctx,
++                             const float * input, const void * kernel_data,
++                             float * output,
++                             int IW, int IH, int OW, int OH,
++                             int s, int Cin, int Cout, int N);

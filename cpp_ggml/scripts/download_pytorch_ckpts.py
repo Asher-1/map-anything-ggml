@@ -40,6 +40,12 @@ CKPTS = [
     # pi4 (yyfz233; pi^4 4D geometry+motion, ~0.5B). The torch side needs
     # CUDA + FlexGEMM (pinned b2fadb29) for the sparse refiner.
     ("pi4/model.safetensors",           "yyfz233/Pi4",         "model.safetensors"),
+    # moge-2 (Ruicheng; single-view metric point map / depth / intrinsics).
+    # model.pt carries BOTH the state_dict ("model") and the architecture
+    # config ("model_config") that MoGeModel.from_pretrained reads; the
+    # converter writes every model_config field into the GGUF metadata, so
+    # the C++ builder never hard-codes a structural constant.
+    ("moge2/model.pt",                  "Ruicheng/moge-2-vitl", "model.pt"),
 ]
 
 

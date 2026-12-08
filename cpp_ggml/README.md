@@ -1,6 +1,6 @@
-# cpp_ggml — seven 3D-vision models in pure C++ (ggml 0.24.0)
+# cpp_ggml — eight 3D-vision models in pure C++ (ggml 0.24.0)
 
-Pure C++ ggml inference for seven feed-forward 3D-vision models, with zero
+Pure C++ ggml inference for eight feed-forward 3D-vision models, with zero
 PyTorch dependency at runtime:
 
 | Model | Alias | Family / paradigm | Outputs |
@@ -12,6 +12,7 @@ PyTorch dependency at runtime:
 | Pi4 | `pi4` | pi3 + metric + sparse depth refiner | + `.scale.bin`, `--tracking` heads (tracks, visibility, dynamic mask, 3D tracks) |
 | [facebook/map-anything](https://github.com/facebookresearch/map-anything) | `mapanything` | unified (N-view, AAT) | + rays, non-ambiguous mask, metric scale |
 | [naver/DUSt3R](https://github.com/naver/dust3r) | `dust3r` | pair-wise ancestor | two pointmaps in view1's frame, conf, depth (no pose head) |
+| [microsoft/MoGe](https://github.com/microsoft/MoGe) (`Ruicheng/moge-2-vitl`) | `moge2` | **monocular** | metric pointmap, depth, validity mask, intrinsics, metric scale (no pose, S=1) |
 
 ggml is pinned as a git submodule at v0.24.0 (`third_party/ggml` @
 `456172e`); each model's official source is attached under
@@ -50,6 +51,16 @@ sets, seed 777, 2 views, Wx336, 2026-11-27) — full two-sided tables in
 - **dust3r** — pick for resource-constrained devices or maximum throughput
   (pair-wise S=2 only; the family's mildest quantization degradation).
 - **pi3x** — balanced alternative with a pinned paper protocol.
+- **moge2** — the only MONOCULAR model (S=1): metric pointmap + depth +
+  validity mask + intrinsics from a single image. It is NOT in the table
+  above because that protocol (MapAnything ETH3D, 130 sets, 2 views) is
+  multi-view by construction; moge2 is evaluated on the OFFICIAL MoGe
+  harness instead (`--mg moge2`, 10 benchmarks, 7500 images) — see
+  [benchmarks/charts/moge2/moge2_report.md](benchmarks/charts/moge2/moge2_report.md).
+  CUDA **31.67 ms f16 / 29.16 ms q8_0** at 518x518 S=1 vs 45.07 ms official
+  torch fp32 (**1.42x / 1.55x**); Vulkan 57.4 / 56.7 ms; CPU 2.64 / 2.69 s vs
+  2.17 s torch (CUDA re-measured 2026-12-08 after the im2col / conv_transpose
+  kernels; Vulkan and CPU are unaffected by those CUDA-only levers).
 
 Every model's f16, q8_0 and K tier passes the quantization x backend gate
 matrix on CPU/CUDA/Vulkan — **57/57 on 2026-11-28** (+ 3/3 for the
@@ -58,6 +69,10 @@ dequant-staging fix in `src/vggt_graph.cpp` (the three CPU cells that failed
 on 2026-11-27 — omega q8_0 depth, pi3 q5_K and pi3x q6_K local_points — now
 pass with the thresholds unchanged; root cause and the 11-27 -> 11-28 table in
 [benchmarks/results/gate_matrix.md](benchmarks/results/gate_matrix.md)).
+The 2026-12-08 re-run with moge2 added is **63/63 PASS** (the fleet log is a
+`.log`, which `.gitignore` excludes; moge2's own six cells — f16/q8_0 x
+CPU/CUDA/Vulkan — are the tracked copy in
+[benchmarks/results/moge2/gate_matrix_moge2_2026-12-08g.txt](benchmarks/results/moge2/gate_matrix_moge2_2026-12-08g.txt)).
 Each model ships ONE measured K tier (q6_K for omega/pi3x/dust3r, q5_K for
 pi3/mapanything; none below q8_0 for pi4/vggt-1b). No f32 GGUF is shipped by
 any model (all retired 2026-11-28).
@@ -119,7 +134,7 @@ default resolution, use cases and the official-protocol artifacts.
 # --timing: JSON phase breakdown on stderr, mirrored to <prefix>.meta.json
 ```
 
-Output files are dispatched by the GGUF architecture into **three contract
+Output files are dispatched by the GGUF architecture into **four contract
 families** (file names identical within a family; see
 `src/cli.cpp` header):
 
@@ -132,6 +147,16 @@ families** (file names identical within a family; see
   `.mask.bin`, `.scale.bin`);
 - dust3r family: `.local_points.bin` (both views in view1's frame),
   `.conf.bin`, `.depth.bin`, `.points.bin`.
+- **monocular family** (moge2): `.local_points.bin` (metric camera-frame
+  pointmap rebuilt by force_projection), `.depth.bin` (camera-z),
+  `.mask.bin` (binary sigmoid > 0.5 validity), `.intrinsics.bin`
+  (NORMALIZED 3x3: fx/fy relative to W/H, cx = cy = 0.5),
+  `.scale.bin` (exp of the scale head); `meta.json` records
+  `layout.pose = "none"`. `--out-size <H> <W>` resizes the head output to
+  the ORIGINAL image size (that is what the official `infer()` does), so the
+  dense outputs may live at a resolution that differs from the encoder
+  input — `meta.json`'s `layout.depth = "S,<oH>,<oW>"` carries the actual
+  geometry.
 
 Package into the official demo's `predictions.npz` contract with
 `scripts/make_predictions_npz.py --prefix /tmp/out`.

@@ -4,6 +4,15 @@
 //   --bin frames.bin --H h --W w --S n
 //       raw f32 frames in [0,1], torch (S,3,H,W) order (the bit-exact
 //       parity path, produced by the official Python loader)
+//   --bin-list list.txt --H h --W w --S n
+//       many frame files at ONE shape, one process: each line is
+//       "<frames.bin> <out_prefix>" and the graph is built once (the
+//       official-eval baseline path — a per-image process would reload the
+//       1.3 GB GGUF for every sample)
+//   --serve --H h --W w --S n
+//       the stdin-driven variant of --bin-list: one "<frames.bin>
+//       <out_prefix>" line in, one "OK" / "ERR ..." line out, weights and
+//       graph stay resident across the whole session
 //   --bin-u8 frames_u8.bin --H h --W w --S n
 //       raw uint8 frames in [0,255] (same CHW order); a quarter of the
 //       f32 payload for pipelines that already hold 8-bit captures
@@ -32,6 +41,11 @@
 //     metric_scale factor in .scale.bin, like mapanything)
 //   dust3r family (pair-wise, no pose head): .local_points.bin (both views
 //     in view1's frame), .conf.bin, .depth.bin, .points.bin
+//   moge2 family (monocular, no pose): .local_points.bin (metric camera-frame
+//     point map), .depth.bin, .mask.bin, .intrinsics.bin (normalized 3x3),
+//     .scale.bin (+ .normal.bin when the GGUF carries a normal head)
+//     --out-size h w resizes the head output to the ORIGINAL image size
+//     (the official model does exactly that; default = the input size)
 // plus <prefix>.meta.json for every family.
 
 #include "backend.hpp"
@@ -47,6 +61,8 @@
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
+#include <fstream>
+#include <iostream>
 #include <map>
 #include <numeric>
 #include <string>
@@ -181,6 +197,8 @@ bool load_frames(const std::string& bin_f32, const std::string& bin_u8,
 
 int main(int argc, char** argv) {
     std::string model_path, bin_path, bin_u8_path, out_prefix = "/tmp/vggt";
+    std::string bin_list;
+    bool serve = false;
     std::vector<std::string> images;
     int H = 0, W = 0, S = 0;
     int image_size = 512;  // official demo default (per-checkpoint resolution)
@@ -201,10 +219,16 @@ int main(int argc, char** argv) {
         if (a == "--model") model_path = next("--model");
         else if (a == "--bin") bin_path = next("--bin");
         else if (a == "--bin-u8") bin_u8_path = next("--bin-u8");
+        else if (a == "--bin-list") bin_list = next("--bin-list");
+        else if (a == "--serve") serve = true;
         else if (a == "--images") { images.push_back(next("--images")); }
         else if (a == "--H") H = std::stoi(next("--H"));
         else if (a == "--W") W = std::stoi(next("--W"));
         else if (a == "--S") S = std::stoi(next("--S"));
+        else if (a == "--out-size") {  // moge2: head-output resize target
+            ropts.out_height = std::stoi(next("--out-size"));
+            ropts.out_width = std::stoi(next("--out-size"));
+        }
         else if (a == "--image-size") image_size = std::stoi(next("--image-size"));
         else if (a == "--resize-mode") resize_mode = next("--resize-mode");
         else if (a == "--out-prefix") out_prefix = next("--out-prefix");
@@ -233,6 +257,7 @@ int main(int argc, char** argv) {
                     "[--out-prefix p] "
                     "[--timing] [--warmup n] [--repeats n] [--threads n]\n"
                     "                [--f32-accuracy] [--f16-act] [--tracking] [--query-frame n] "
+                    "[--out-size h w] [--bin-list list.txt] [--serve] "
                     "[--dump-dir d] [--dot graph.dot]\n");
             return 0;
         }
@@ -268,12 +293,15 @@ int main(int argc, char** argv) {
     // unified input funnel: whatever the source, frames.data holds
     // (S,3,H,W) f32 in [0,1] from here on
     Frames frames;
-    if (!load_frames(bin_path, bin_u8_path, images, H, W, S, image_size,
+    if (bin_list.empty() && !serve &&
+        !load_frames(bin_path, bin_u8_path, images, H, W, S, image_size,
                      model->meta.patch_size, resize_mode, frames))
         return 1;
-    S = frames.S;
-    H = frames.H;
-    W = frames.W;
+    if (bin_list.empty() && !serve) {
+        S = frames.S;
+        H = frames.H;
+        W = frames.W;
+    }
     const double t2 = steady_ms();
 
     VGGTOutputs out;
@@ -281,6 +309,201 @@ int main(int argc, char** argv) {
         log_info("dump-dir: %s (stage dumps are effective only in "
                  "MAPGGML_ENABLE_DUMP=ON builds)", ropts.dump_dir.c_str());
     VGGTRuntime rt(*model, be, S, H, W, ropts);
+
+    // Output writer, shared by the single-shot path and --bin-list batches.
+    auto write_outputs = [&](VGGTOutputs& o, const std::string& prefix) {
+        auto dump = [&](const std::vector<float>& v, const std::string& suffix) {
+            const std::string path = prefix + suffix;
+            FILE* f = fopen(path.c_str(), "wb");
+            if (!f) {
+                log_error("cannot write %s", path.c_str());
+                return;
+            }
+            fwrite(v.data(), sizeof(float), v.size(), f);
+            fclose(f);
+            log_info("wrote %s (%zu floats)", path.c_str(), v.size());
+        };
+        if (model->meta.architecture == "moge2") {
+            // monocular family (MoGe-2): NO pose. .local_points.bin is the
+            // camera-frame METRIC point map (force_projection: rebuilt from depth
+            // + intrinsics), .depth.bin the camera-z, .mask.bin the binary
+            // validity (sigmoid > 0.5), .intrinsics.bin the NORMALIZED 3x3
+            // (fx/fy relative to W/H, cx = cy = 0.5) recovered host-side, and
+            // .scale.bin the metric factor exp(scale head).
+            dump(o.local_points, ".local_points.bin");
+            dump(o.depth, ".depth.bin");
+            dump(o.mask, ".mask.bin");
+            dump(o.intrinsics, ".intrinsics.bin");
+            if (o.metric_scale > 0.0f) {
+                std::vector<float> sc{o.metric_scale};
+                dump(sc, ".scale.bin");
+            }
+            if (!o.normal.empty()) dump(o.normal, ".normal.bin");
+        } else if (model->meta.architecture == "dust3r") {
+            // pair-wise family (M5): the model has NO pose head (dust3r's
+            // poses come from the out-of-network global-alignment optimizer,
+            // not ported). Both pointmaps live in view1's frame: s0 = head1
+            // pts3d_in_self_view, s1 = head2 pts3d_in_other_view; conf is
+            // 1+exp; depth is the pts3d camera-frame z.
+            dump(o.local_points, ".local_points.bin");
+            dump(o.conf, ".conf.bin");
+            dump(o.depth, ".depth.bin");
+            dump(o.world_points, ".points.bin");
+        } else if (o.camera_poses.empty()) {
+            // vggt family contract: pose_enc(S,9) + dedicated depth head.
+            // vggt-1b additionally fills world_points/world_points_conf (the
+            // official point head, view0-frame world pointmap); vggt-omega has
+            // no point head so the conditional dumps are skipped there.
+            dump(o.pose_enc, ".pose.bin");
+            dump(o.depth, ".depth.bin");
+            dump(o.depth_conf, ".depth_conf.bin");
+            if (!o.text_embedding.empty())
+                dump(o.text_embedding, ".text_embedding.bin");
+            if (!o.world_points.empty()) {
+                dump(o.world_points, ".points.bin");
+                dump(o.world_points_conf, ".points_conf.bin");
+            }
+        } else {
+            // pi3/mapanything family: pose.bin is the camera-to-world 4x4 stack.
+            // These models have no dedicated depth head; the official convention
+            // (and every eval here) uses the camera-frame z of the local points,
+            // so emit .depth.bin too for a uniform cross-family output contract.
+            dump(o.camera_poses, ".pose.bin");
+            dump(o.pose_raw, ".pose_raw.bin");
+            dump(o.local_points, ".local_points.bin");
+            if (o.depth.empty() && !o.local_points.empty()) {
+                const size_t n = o.local_points.size() / 3;
+                o.depth.resize(n);
+                for (size_t i = 0; i < n; i++)
+                    o.depth[i] = o.local_points[3 * i + 2];
+            }
+            dump(o.depth, ".depth.bin");
+            dump(o.conf, ".conf.bin");
+            dump(o.world_points, ".points.bin");
+            if (!o.mask.empty()) dump(o.mask, ".mask.bin");
+            if (o.metric_scale > 0.0f) {
+                std::vector<float> sc{o.metric_scale};
+                dump(sc, ".scale.bin");
+            }
+            // pi4 tracking (--tracking): motion-decoder patch tokens {C, P, S}
+            // ne0-fast (flat addr = c + C*(p + P*s)); the tracker/motion-mask
+            // graphs consume them in later phase-2 steps.
+            if (!o.motion_tokens.empty()) dump(o.motion_tokens, ".motion.bin");
+            // pi4 tracking head (--tracking): tracks {S,H,W,2} full-res pixel
+            // coords relative to the query frame; visibility / track_conf
+            // {S,H,W} sigmoid probabilities (official prediction convention).
+            if (!o.tracks.empty()) {
+                dump(o.tracks, ".tracks.bin");
+                dump(o.visibility, ".visibility.bin");
+                dump(o.track_conf, ".track_conf.bin");
+            }
+            // pi4 motion mask + lifted tracks (--tracking): dynamic_mask
+            // {S,H,W} sigmoid; tracks_3d {S,H,W,3} metric world points at the
+            // track coords, NaN outside the frame (official lift_tracks).
+            if (!o.dynamic_mask.empty()) {
+                dump(o.dynamic_mask, ".dynamic_mask.bin");
+                dump(o.tracks_3d, ".tracks_3d.bin");
+            }
+        }
+    };
+
+    // --bin-list: many frame files at ONE shape, one process (the graph is
+    // built once). Each line is "<frames.bin> <out_prefix>". This is what the
+    // official-eval baseline uses so a benchmark's hundreds of images do not
+    // each pay the ~1.3 GB GGUF load + graph build.
+    if (!bin_list.empty()) {
+        if (S <= 0 || H <= 0 || W <= 0) {
+            log_error("--bin-list requires explicit --S/--H/--W");
+            return 1;
+        }
+        const size_t want = (size_t)S * 3 * H * W;
+        std::ifstream lf(bin_list);
+        if (!lf) {
+            log_error("cannot open --bin-list %s", bin_list.c_str());
+            return 1;
+        }
+        std::string line;
+        int done = 0;
+        while (std::getline(lf, line)) {
+            if (line.empty() || line[0] == '#') continue;
+            const size_t sp = line.find_first_of(" \t");
+            if (sp == std::string::npos) {
+                log_error("--bin-list line needs '<frames.bin> <out_prefix>': %s",
+                          line.c_str());
+                return 1;
+            }
+            const std::string fpath = line.substr(0, sp);
+            const std::string prefix = line.substr(line.find_first_not_of(" \t", sp));
+            std::ifstream ff(fpath, std::ios::binary);
+            if (!ff) {
+                log_error("cannot open %s", fpath.c_str());
+                return 1;
+            }
+            frames.data.resize(want);
+            ff.read(reinterpret_cast<char*>(frames.data.data()),
+                    (std::streamsize)(want * sizeof(float)));
+            if ((size_t)ff.gcount() != want * sizeof(float)) {
+                log_error("%s: expected %zu f32, got %zu", fpath.c_str(), want,
+                          (size_t)ff.gcount() / sizeof(float));
+                return 1;
+            }
+            if (!rt.run(frames.data.data(), out)) return 1;
+            write_outputs(out, prefix);
+            done++;
+        }
+        log_info("batch done: %d frame file(s)", done);
+        return 0;
+    }
+
+    // --serve: the stdin-driven variant of --bin-list. Same one-shape,
+    // one-process contract, but each entry is answered with a single "OK" /
+    // "ERR ..." line on stdout so a driver can keep the 1.3 GB weights and the
+    // built graph alive across a whole benchmark instead of paying the load
+    // per sample. Requires explicit --S/--H/--W.
+    if (serve) {
+        if (S <= 0 || H <= 0 || W <= 0) {
+            log_error("--serve requires explicit --S/--H/--W");
+            return 1;
+        }
+        const size_t want = (size_t)S * 3 * H * W;
+        frames.data.resize(want);
+        std::string line;
+        while (std::getline(std::cin, line)) {
+            if (line.empty() || line[0] == '#') continue;
+            const size_t sp = line.find_first_of(" \t");
+            if (sp == std::string::npos) {
+                printf("ERR bad line\n");
+                fflush(stdout);
+                continue;
+            }
+            const std::string fpath = line.substr(0, sp);
+            const std::string prefix =
+                line.substr(line.find_first_not_of(" \t", sp));
+            std::ifstream ff(fpath, std::ios::binary);
+            if (!ff) {
+                printf("ERR cannot open %s\n", fpath.c_str());
+                fflush(stdout);
+                continue;
+            }
+            ff.read(reinterpret_cast<char*>(frames.data.data()),
+                    (std::streamsize)(want * sizeof(float)));
+            if ((size_t)ff.gcount() != want * sizeof(float)) {
+                printf("ERR %s expected %zu f32\n", fpath.c_str(), want);
+                fflush(stdout);
+                continue;
+            }
+            if (!rt.run(frames.data.data(), out)) {
+                printf("ERR run failed\n");
+                fflush(stdout);
+                continue;
+            }
+            write_outputs(out, prefix);
+            printf("OK\n");
+            fflush(stdout);
+        }
+        return 0;
+    }
+
     // Warmup iterations let ggml's CUDA graph replay engage: the CUDA backend
     // only starts capturing after two consecutive computes with unchanged
     // graph properties, and a fresh process would otherwise never reach
@@ -300,83 +523,7 @@ int main(int argc, char** argv) {
     }
     const double t3 = steady_ms();
 
-    auto dump = [&](const std::vector<float>& v, const std::string& suffix) {
-        const std::string path = out_prefix + suffix;
-        FILE* f = fopen(path.c_str(), "wb");
-        if (!f) {
-            log_error("cannot write %s", path.c_str());
-            return;
-        }
-        fwrite(v.data(), sizeof(float), v.size(), f);
-        fclose(f);
-        log_info("wrote %s (%zu floats)", path.c_str(), v.size());
-    };
-    if (model->meta.architecture == "dust3r") {
-        // pair-wise family (M5): the model has NO pose head (dust3r's
-        // poses come from the out-of-network global-alignment optimizer,
-        // not ported). Both pointmaps live in view1's frame: s0 = head1
-        // pts3d_in_self_view, s1 = head2 pts3d_in_other_view; conf is
-        // 1+exp; depth is the pts3d camera-frame z.
-        dump(out.local_points, ".local_points.bin");
-        dump(out.conf, ".conf.bin");
-        dump(out.depth, ".depth.bin");
-        dump(out.world_points, ".points.bin");
-    } else if (out.camera_poses.empty()) {
-        // vggt family contract: pose_enc(S,9) + dedicated depth head.
-        // vggt-1b additionally fills world_points/world_points_conf (the
-        // official point head, view0-frame world pointmap); vggt-omega has
-        // no point head so the conditional dumps are skipped there.
-        dump(out.pose_enc, ".pose.bin");
-        dump(out.depth, ".depth.bin");
-        dump(out.depth_conf, ".depth_conf.bin");
-        if (!out.text_embedding.empty())
-            dump(out.text_embedding, ".text_embedding.bin");
-        if (!out.world_points.empty()) {
-            dump(out.world_points, ".points.bin");
-            dump(out.world_points_conf, ".points_conf.bin");
-        }
-    } else {
-        // pi3/mapanything family: pose.bin is the camera-to-world 4x4 stack.
-        // These models have no dedicated depth head; the official convention
-        // (and every eval here) uses the camera-frame z of the local points,
-        // so emit .depth.bin too for a uniform cross-family output contract.
-        dump(out.camera_poses, ".pose.bin");
-        dump(out.pose_raw, ".pose_raw.bin");
-        dump(out.local_points, ".local_points.bin");
-        if (out.depth.empty() && !out.local_points.empty()) {
-            const size_t n = out.local_points.size() / 3;
-            out.depth.resize(n);
-            for (size_t i = 0; i < n; i++)
-                out.depth[i] = out.local_points[3 * i + 2];
-        }
-        dump(out.depth, ".depth.bin");
-        dump(out.conf, ".conf.bin");
-        dump(out.world_points, ".points.bin");
-        if (!out.mask.empty()) dump(out.mask, ".mask.bin");
-        if (out.metric_scale > 0.0f) {
-            std::vector<float> sc{out.metric_scale};
-            dump(sc, ".scale.bin");
-        }
-        // pi4 tracking (--tracking): motion-decoder patch tokens {C, P, S}
-        // ne0-fast (flat addr = c + C*(p + P*s)); the tracker/motion-mask
-        // graphs consume them in later phase-2 steps.
-        if (!out.motion_tokens.empty()) dump(out.motion_tokens, ".motion.bin");
-        // pi4 tracking head (--tracking): tracks {S,H,W,2} full-res pixel
-        // coords relative to the query frame; visibility / track_conf
-        // {S,H,W} sigmoid probabilities (official prediction convention).
-        if (!out.tracks.empty()) {
-            dump(out.tracks, ".tracks.bin");
-            dump(out.visibility, ".visibility.bin");
-            dump(out.track_conf, ".track_conf.bin");
-        }
-        // pi4 motion mask + lifted tracks (--tracking): dynamic_mask
-        // {S,H,W} sigmoid; tracks_3d {S,H,W,3} metric world points at the
-        // track coords, NaN outside the frame (official lift_tracks).
-        if (!out.dynamic_mask.empty()) {
-            dump(out.dynamic_mask, ".dynamic_mask.bin");
-            dump(out.tracks_3d, ".tracks_3d.bin");
-        }
-    }
+    write_outputs(out, out_prefix);
 
     const double t4 = steady_ms();
 
@@ -449,9 +596,11 @@ int main(int argc, char** argv) {
         const int oH = out.out_h > 0 ? out.out_h : H;
         const int oW = out.out_w > 0 ? out.out_w : W;
         const bool is_pi3 = !out.camera_poses.empty();
-        const char* pose_layout = model->meta.architecture == "dust3r"
-                                      ? "none"
-                                      : (is_pi3 ? "S,16" : "S,9");
+        const char* pose_layout =
+            (model->meta.architecture == "dust3r" ||
+             model->meta.architecture == "moge2")
+                ? "none"
+                : (is_pi3 ? "S,16" : "S,9");
         fprintf(f,
                 "{\"backend\":\"%s\",\"model\":\"%s\",\"S\":%d,\"H\":%d,"
                 "\"W\":%d,\"image_size\":%d,"

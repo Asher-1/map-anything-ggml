@@ -59,17 +59,19 @@ The framework provides the **complete stack**—data processing, training, infer
 
 ## cpp_ggml — Pure C++ (ggml) Inference
 
-[`cpp_ggml/`](cpp_ggml/) is a **pure C++ ggml inference stack** for seven
+[`cpp_ggml/`](cpp_ggml/) is a **pure C++ ggml inference stack** for eight
 feed-forward 3D-vision models with **zero PyTorch dependency at runtime**:
-VGGT-Omega (default), VGGT-1B, Pi3, Pi3X, Pi4, MapAnything and DUSt3R — each
+VGGT-Omega (default), VGGT-1B, Pi3, Pi3X, Pi4, MapAnything, DUSt3R and
+MoGe-2 (monocular) — each
 verified against its official PyTorch implementation with the
 quantization x backend gate matrix (f16/q8_0 plus ONE measured K tier per
-model — q6_K or q5_K, chosen by official-protocol accuracy; pi4 and vggt-1b
-stop at q8_0 — x CPU/CUDA/Vulkan, 57/57 PASS on 2026-11-28 + 3/3 for
-mapanything's q5_K tier added later that day) and
+model — q6_K or q5_K, chosen by official-protocol accuracy; pi4, vggt-1b and
+moge2 stop at q8_0 — x CPU/CUDA/Vulkan, **63/63 PASS on 2026-12-08**) and
 the official MapAnything ETH3D protocol
 (130 sets; cpp f16 within 1% of torch on depth / pointmaps / ATE for six
-models, 3.9% for pi3).
+models, 3.9% for pi3). MoGe-2 is monocular and therefore NOT on that
+multi-view protocol; it is gated and evaluated on the official MoGe harness
+instead (see below).
 
 **Cross-model accuracy** (official protocol, official torch side, 2026-11-27;
 all two-sided tables and every quant tier in
@@ -91,7 +93,19 @@ a heavier shared desktop load than the other rows; see `cpp_ggml/models/MODEL_CA
 **Pick a model**: vggt-omega for best accuracy · mapanything for metric
 scale & poses · pi4 for metric 4D geometry and point tracking · dust3r for
 resource-constrained devices / throughput · pi3x for a balanced paper-pinned
-alternative.
+alternative · **moge2** for single-image metric geometry (the only
+monocular model: pointmap + depth + validity mask + intrinsics, no pose).
+
+### MoGe-2 — the monocular model (`--models moge2`)
+
+`Ruicheng/moge-2-vitl` (DINOv2 ViT-L/14 encoder + ConvStack neck/heads +
+host-side intrinsics recovery). Gate 6/6 (f16/q8_0 x CPU/CUDA/Vulkan). It is
+evaluated on the **official MoGe harness** (`--mg moge2`, 10 benchmarks,
+7500 images, `resolution_level=9`) rather than the multi-view ETH3D protocol
+above, because it takes a single image. 518x518 S=1 latency: CUDA **31.67 ms
+f16 / 29.16 ms q8_0** vs 45.07 ms official torch fp32 (**1.42x / 1.55x**);
+Vulkan 57.4 / 56.7 ms; CPU 2.64 / 2.69 s vs 2.17 s torch. Full report:
+[cpp_ggml/benchmarks/charts/moge2/moge2_report.md](cpp_ggml/benchmarks/charts/moge2/moge2_report.md).
 
 ### Fleet comparison — all seven models under one protocol
 
@@ -142,6 +156,7 @@ quantization matrices and the porting notes.
 
 - [Overview](#overview)
 - [cpp\_ggml — Pure C++ (ggml) Inference](#cpp_ggml--pure-c-ggml-inference)
+  - [MoGe-2 — the monocular model (`--models moge2`)](#moge-2--the-monocular-model---models-moge2)
   - [Fleet comparison — all seven models under one protocol](#fleet-comparison--all-seven-models-under-one-protocol)
 - [Table of Contents](#table-of-contents)
 - [Quick Start](#quick-start)

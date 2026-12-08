@@ -33,10 +33,28 @@ def main() -> None:
     if not (s and h and w):
         meta = json.loads(Path(f"{prefix}.meta.json").read_text())
         s, h, w = s or meta["S"], h or meta["H"], w or meta["W"]
+        # dense outputs may live at a resolution that differs from the input
+        # (moge2 --out-size, original-VGGT at non-multiple sizes): meta.json
+        # records the ACTUAL geometry in layout.depth. cli.cpp writes that
+        # field as the LITERAL "S,<oH>,<oW>" — the leading "S" is a label for
+        # the view axis, not a number, so it must not be int()-parsed (the
+        # first version did, and every family crashed with
+        # `ValueError: invalid literal for int() with base 10: 'S'`).
+        lay = meta.get("layout", {}).get("depth")
+        if lay and not (args.h and args.w):
+            parts = lay.split(",")
+            if len(parts) == 3 and parts[0] == "S":
+                try:
+                    h, w = int(parts[1]), int(parts[2])
+                except ValueError:
+                    pass   # unknown layout dialect: keep the meta H/W
 
     pose_path = Path(f"{prefix}.pose.bin")
     if not pose_path.exists():
-        _save_dust3r(prefix, s, h, w)
+        if Path(f"{prefix}.intrinsics.bin").exists():
+            _save_monocular(prefix, s, h, w)
+        else:
+            _save_dust3r(prefix, s, h, w)
         return
     pose_n = pose_path.stat().st_size // 4
     per_view = pose_n // s
@@ -66,6 +84,43 @@ def _save_dust3r(prefix, s, h, w):
     np.savez(out, **arrays)
     print(f"wrote {out} keys: {', '.join(keys)} (no pose: dust3r has no "
           f"pose head)")
+
+
+def _save_monocular(prefix, s, h, w):
+    """moge2 (MoGe-2) contract: MONOCULAR, NO pose. The intrinsics are
+    already NORMALIZED (fx/fy relative to W/H, cx = cy = 0.5), so the pixel
+    intrinsics below are K = [[fx*W, 0, cx*W], [0, fy*H, cy*H], [0, 0, 1]].
+    local_points is the metric camera-frame point map rebuilt by
+    force_projection (depth + intrinsics), depth the camera-z, mask the
+    binary sigmoid > 0.5 validity, scale the exp(scale head) factor."""
+    depth = np.fromfile(f"{prefix}.depth.bin", dtype=np.float32).reshape(s, h, w)
+    local = np.fromfile(f"{prefix}.local_points.bin",
+                        dtype=np.float32).reshape(s, h, w, 3)
+    kn = np.fromfile(f"{prefix}.intrinsics.bin",
+                     dtype=np.float32).reshape(s, 3, 3)
+    K = kn.copy()
+    K[:, 0, 0] *= w
+    K[:, 1, 1] *= h
+    K[:, 0, 2] *= w
+    K[:, 1, 2] *= h
+    out = prefix.parent / (prefix.name + ".predictions.npz")
+    keys = ["depth", "local_points", "intrinsics_normalized", "intrinsics"]
+    arrays = dict(depth=depth[..., None], local_points=local,
+                  intrinsics_normalized=kn, intrinsics=K)
+    if (p := Path(f"{prefix}.mask.bin")).exists():
+        arrays["mask"] = np.fromfile(
+            p, dtype=np.float32).reshape(s, h, w).astype(bool)
+        keys.append("mask")
+    if (p := Path(f"{prefix}.scale.bin")).exists():
+        arrays["metric_scale"] = np.fromfile(p, dtype=np.float32).reshape(s)
+        keys.append("metric_scale")
+    if (p := Path(f"{prefix}.normal.bin")).exists():
+        arrays["normal"] = np.fromfile(
+            p, dtype=np.float32).reshape(s, h, w, 3)
+        keys.append("normal")
+    np.savez(out, **arrays)
+    print(f"wrote {out} keys: {', '.join(keys)} (no pose: moge2 is "
+          f"monocular)")
 
 
 def _save_vggt(prefix, s, h, w):

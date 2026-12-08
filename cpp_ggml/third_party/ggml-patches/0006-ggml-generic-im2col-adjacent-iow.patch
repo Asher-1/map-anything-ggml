@@ -1,0 +1,164 @@
+diff --git a/src/ggml-cuda/im2col.cu b/src/ggml-cuda/im2col.cu
+--- a/src/ggml-cuda/im2col.cu
++++ b/src/ggml-cuda/im2col.cu
+@@ -58,6 +58,15 @@
+     const int64_t IC_KH_KW = IC * KH * KW;
+     const int64_t num_blocks = (IC_KH_KW + CUDA_IM2COL_BLOCK_SIZE - 1) / CUDA_IM2COL_BLOCK_SIZE;
+     const int64_t N_OH = N * OH;
++    // map-anything-ggml patch 0006: adjacent-iow tiling, s0==1 only (the reuse
++    // needs iiw to advance by one per iow). MAPGGML_NO_IM2COL_TP4 is the A/B
++    // control arm; set-but-empty also disables, so an "on" run must UNSET it.
++    // Placed after N_OH rather than right after IC_KH_KW so this hunk's 3-line
++    // lead context stays clear of patch 0001's tail context in this file.
++    if (s0 == 1 && getenv("MAPGGML_NO_IM2COL_TP4") == nullptr) {
++        ggml_cuda_im2col_tp4(x, dst, IW, IH, OW, OH, KW, KH, IC, N, IC_IH_IW, IH_IW, s0, s1, p0, p1, d0, d1, stream);
++        return;
++    }
+     const int64_t KH_KW = KW*KH;
+     dim3 block_nums(num_blocks, MIN(OW, MAX_GRIDDIM_Y), MIN(N_OH, MAX_GRIDDIM_Z));
+     im2col_kernel<<<block_nums, MIN(IC_KH_KW, CUDA_IM2COL_BLOCK_SIZE) , 0, stream>>>(x, dst, IC, IW, IH, OH, OW, KW, KH,
+@@ -281,3 +290,116 @@
+                            s0, s1, s2, p0, p1, p2, d0, d1, d2, stream);
+     }
+ }
++
++// ============================================================ patch 0006 ====
++// Adjacent-iow tiled im2col.
++//
++// WHY: im2col_kernel gives one block exactly ONE (iow, ioh). Its 576 threads
++// (64 input channels x 9 taps, moge2 3x3) gather 576 src elements spread over
++// 64 channel planes 1.41 MB apart, so the 9x window reuse NEVER reaches L1 and
++// the reads miss to L2. Measured on moge2 f16 518x518 S=1 (nsys 2026-12-08):
++// 15.84 ms over 53 instances = 273 GB/s of a ~1000 GB/s part — i.e. NOT
++// bandwidth bound, contrary to the "already at the bandwidth bound" reading of
++// the raw share. Vectorising the store alone (V=2, one warp = 128 B) reached
++// only 388 GB/s, which is what falsified the write-granularity hypothesis and
++// pointed at the reads instead.
++//
++// WHAT: give one block 4 adjacent iow. With s0==1 the taps of those iow land
++// on consecutive src elements of the SAME cache line, so the 9x reuse becomes
++// real. Microbench (RTX 4090, sm_89, bit-exact vs im2col_kernel in every case):
++//   3x3 src{594,594,64}  ->dst[576,592,592]   1826 us 271 GB/s ->  741 us 667 GB/s (2.46x)
++//   3x3 src{298,298,64}  ->dst[576,296,296]    459 us 269 GB/s ->  188 us 658 GB/s (2.44x)
++//   3x3 src{150,150,128} ->dst[1152,148,148]   206 us 301 GB/s ->   81 us 767 GB/s (2.55x)
++//   3x3 src{76,76,256}   ->dst[2304,74,74]     103 us 304 GB/s ->   42 us 738 GB/s (2.43x)
++//   1x1 src{592,592,32}  ->dst[32,592,592]     176 us 381 GB/s ->   61 us 1110 GB/s (2.91x)
++// V=1 on purpose: V=2/TP=2 measured SLOWER than V=1/TP=4 on every 3x3 shape
++// (880 vs 741 us on the largest), so the store width is not the lever — the
++// read reuse is. Only s0==1 is routed here (see the dispatch in im2col_cuda).
++//
++// Bit-exact with im2col_kernel: the same elements are read in the same order
++// per dst slot and stored individually, no arithmetic is reordered or fused.
++template <typename S, typename T>
++static __global__ void im2col_tp4_kernel(
++        const S * x, T * dst,
++        int64_t IC, int64_t IW, int64_t IH, int64_t OH, int64_t OW, int64_t KW, int64_t KH,
++        int64_t IC_IH_IW, int64_t IH_IW, int64_t N_OH, int64_t KH_KW, int64_t IC_KH_KW,
++        int s0, int s1, int p0, int p1, int d0, int d1) {
++    const int64_t i = threadIdx.x + blockIdx.x * blockDim.x;
++    if (i >= IC_KH_KW) {
++        return;
++    }
++
++    const int64_t iic = i / KH_KW;
++    const int64_t rem = i - iic * KH_KW;
++    const int64_t ikh = rem / KW;
++    const int64_t ikw = rem - ikh * KW;
++
++    // loop-invariant parts of the src offset
++    const int64_t c_off = iic * IC_IH_IW;
++    const int64_t kw_d  = ikw * d0;
++    const int64_t kh_d  = ikh * d1;
++
++    for (int64_t iz = blockIdx.z; iz < N_OH; iz += MAX_GRIDDIM_Z) {
++        const int64_t in  = iz / OH;
++        const int64_t ioh = iz - in * OH;
++        const int64_t h   = ioh * s1 - p1 + kh_d;
++        const bool    hok = h >= 0 && h < IH;
++
++        for (int64_t iow0 = (int64_t) blockIdx.y * 4; iow0 < OW;
++             iow0 += (int64_t) MAX_GRIDDIM_Y * 4) {
++            #pragma unroll
++            for (int t = 0; t < 4; t++) {
++                const int64_t iow = iow0 + t;
++                if (iow >= OW) {
++                    break;
++                }
++                const int64_t w = iow * s0 - p0 + kw_d;
++                const int64_t offset_dst = ((in * OH + ioh) * OW + iow) * IC_KH_KW + i;
++
++                if (!hok || w < 0 || w >= IW) {
++                    dst[offset_dst] = 0.0f;
++                } else {
++                    dst[offset_dst] = x[in * IH_IW + c_off + h * IW + w];
++                }
++            }
++        }
++    }
++
++    GGML_UNUSED(IC);
++    GGML_UNUSED(KH);
++}
++
++template <typename S, typename T>
++static void im2col_tp4_cuda(const S * x, T * dst,
++    int64_t IW, int64_t IH, int64_t OW, int64_t OH, int64_t KW, int64_t KH, int64_t IC,
++    int64_t N, int64_t IC_IH_IW, int64_t IH_IW,
++    int s0, int s1, int p0, int p1, int d0, int d1, cudaStream_t stream) {
++    const int64_t IC_KH_KW   = IC * KH * KW;
++    const int64_t N_OH       = N * OH;
++    const int64_t KH_KW      = KW * KH;
++    const int64_t num_blocks = (IC_KH_KW + CUDA_IM2COL_BLOCK_SIZE - 1) / CUDA_IM2COL_BLOCK_SIZE;
++
++    // grid.y shrinks by the tile width, so the MAX_GRIDDIM_Y wrap stays inside
++    // the kernel's stride loop exactly as in the untiled version.
++    dim3 block_nums(num_blocks, (OW + 3) / 4, MIN(N_OH, MAX_GRIDDIM_Z));
++    im2col_tp4_kernel<<<block_nums, MIN(IC_KH_KW, CUDA_IM2COL_BLOCK_SIZE), 0, stream>>>(
++        x, dst, IC, IW, IH, OH, OW, KW, KH, IC_IH_IW, IH_IW, N_OH, KH_KW, IC_KH_KW,
++        s0, s1, p0, p1, d0, d1);
++}
++
++#define MAPGGML_IM2COL_TP4_WRAP(S_T, T_T)                                                        \
++    void ggml_cuda_im2col_tp4(const S_T * x, T_T * dst,                                          \
++                              int64_t IW, int64_t IH, int64_t OW, int64_t OH,                    \
++                              int64_t KW, int64_t KH, int64_t IC,                                \
++                              int64_t N, int64_t IC_IH_IW, int64_t IH_IW,                        \
++                              int s0, int s1, int p0, int p1, int d0, int d1,                    \
++                              cudaStream_t stream) {                                             \
++        im2col_tp4_cuda<S_T, T_T>(x, dst, IW, IH, OW, OH, KW, KH, IC, N, IC_IH_IW, IH_IW,        \
++                                  s0, s1, p0, p1, d0, d1, stream);                               \
++    }
++
++MAPGGML_IM2COL_TP4_WRAP(float, half)
++MAPGGML_IM2COL_TP4_WRAP(half,  half)
++MAPGGML_IM2COL_TP4_WRAP(float, float)
++MAPGGML_IM2COL_TP4_WRAP(half,  float)
++// ======================================================= end patch 0006 ====
+diff --git a/src/ggml-cuda/im2col.cuh b/src/ggml-cuda/im2col.cuh
+--- a/src/ggml-cuda/im2col.cuh
++++ b/src/ggml-cuda/im2col.cuh
+@@ -4,3 +4,24 @@
+ 
+ void ggml_cuda_op_im2col(ggml_backend_cuda_context & ctx, ggml_tensor * dst);
+ void ggml_cuda_op_im2col_3d(ggml_backend_cuda_context & ctx, ggml_tensor * dst);
++
++// map-anything-ggml patch 0006: adjacent-iow tiled im2col (bit-exact with
++// im2col_kernel, see im2col.cu for the measurement). Declared here rather than
++// in the .cu because the template dispatch site inside im2col_cuda() sits
++// between two patch-0001 hunks and must not grow a forward declaration there.
++void ggml_cuda_im2col_tp4(const float * x, half  * dst,
++                          int64_t IW, int64_t IH, int64_t OW, int64_t OH, int64_t KW, int64_t KH, int64_t IC,
++                          int64_t N, int64_t IC_IH_IW, int64_t IH_IW,
++                          int s0, int s1, int p0, int p1, int d0, int d1, cudaStream_t stream);
++void ggml_cuda_im2col_tp4(const half  * x, half  * dst,
++                          int64_t IW, int64_t IH, int64_t OW, int64_t OH, int64_t KW, int64_t KH, int64_t IC,
++                          int64_t N, int64_t IC_IH_IW, int64_t IH_IW,
++                          int s0, int s1, int p0, int p1, int d0, int d1, cudaStream_t stream);
++void ggml_cuda_im2col_tp4(const float * x, float * dst,
++                          int64_t IW, int64_t IH, int64_t OW, int64_t OH, int64_t KW, int64_t KH, int64_t IC,
++                          int64_t N, int64_t IC_IH_IW, int64_t IH_IW,
++                          int s0, int s1, int p0, int p1, int d0, int d1, cudaStream_t stream);
++void ggml_cuda_im2col_tp4(const half  * x, float * dst,
++                          int64_t IW, int64_t IH, int64_t OW, int64_t OH, int64_t KW, int64_t KH, int64_t IC,
++                          int64_t N, int64_t IC_IH_IW, int64_t IH_IW,
++                          int s0, int s1, int p0, int p1, int d0, int d1, cudaStream_t stream);

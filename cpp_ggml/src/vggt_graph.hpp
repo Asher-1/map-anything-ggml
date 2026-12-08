@@ -75,6 +75,16 @@ struct RuntimeOptions {
     // evaluators that only need poses for extra views. Honored by the
     // vggt-omega builder; others ignore it. Off by default.
     bool cameras_only = false;
+    // MoGe-2 output resolution override. The official model feeds the encoder
+    // an image resized to (base_h*14, base_w*14) but resizes the raw head
+    // output (at base*16) to the ORIGINAL image size, so its outputs — and
+    // therefore the focal/shift solve and force_projection — live at the
+    // original resolution, not at the patch-grid input resolution. Setting
+    // these reproduces that exactly; 0 keeps the historical behavior (output
+    // == input), which every existing gate relies on. Honored only by the
+    // moge2 builder.
+    int out_height = 0;
+    int out_width = 0;
 };
 
 struct VGGTOutputs {
@@ -123,6 +133,13 @@ struct VGGTOutputs {
     // the frame (the official lift_tracks convention).
     std::vector<float> dynamic_mask;     // {S, H, W} probabilities
     std::vector<float> tracks_3d;        // {S, H, W, 3} metric, NaN-padded
+    // MoGe-2 monocular family (empty for every other builder). intrinsics are
+    // the NORMALIZED 3x3 (fx, fy relative to the image width / height, cx =
+    // cy = 0.5) recovered host-side from the point map; normal is the
+    // L2-normalized normal map and stays empty when the GGUF carries no
+    // normal head (moge-2-vitl has none).
+    std::vector<float> intrinsics;       // {S, 3, 3} row-major
+    std::vector<float> normal;           // {S, H, W, 3}
     // Token-consumer support (RuntimeOptions::expose_tokens): the
     // aggregator's cached-layer outputs {2*embed_dim, Nagg, S} f32, appended
     // per layer in cached_layer_idx order (each block contiguous, ne[0]
@@ -187,6 +204,7 @@ class VGGTRuntime {
     struct MapAnythingImpl;
     struct Dust3rImpl;
     struct Pi4Impl;
+    struct MoGe2Impl;
 
    private:
     std::unique_ptr<Impl> impl_;

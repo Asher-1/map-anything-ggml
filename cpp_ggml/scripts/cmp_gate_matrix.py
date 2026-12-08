@@ -66,6 +66,34 @@ def rep(name, a, b, thr_med=0.010, thr_max=None):
     return ok
 
 
+def rep_rel(name, a, b, thr_med, floor=0.05):
+    """Median relative error (the rep() rule, but usable for any tensor)."""
+    d = np.abs(a - b)
+    med = float(np.median(d / np.maximum(np.abs(b), floor)))
+    mx = float(d.max())
+    okk = med < thr_med
+    print(f"  {name:16s} max {mx:.5f}  med_rel {med:.5f}  (gate med < {thr_med:g})"
+          + ("" if okk else "  [FAIL]"))
+    return okk
+
+
+def rep_rate(name, a, b, thr):
+    """Fraction of disagreeing entries (binary masks)."""
+    r = float((a != b).mean())
+    okk = r < thr
+    print(f"  {name:16s} disagree {r:.6f}  (gate < {thr:g})"
+          + ("" if okk else "  [FAIL]"))
+    return okk
+
+
+def rep_scalar(name, a, b, thr):
+    r = abs(float(a) - float(b)) / max(abs(float(b)), 1e-12)
+    okk = r < thr
+    print(f"  {name:16s} torch {float(b):.7f}  cpp {float(a):.7f}  rel {r:.6f}"
+          f"  (gate < {thr:g})" + ("" if okk else "  [FAIL]"))
+    return okk
+
+
 ok = True
 if arch == "pi3":
     td = REF or "/tmp/pi3_spy2"            # dir-style: <td>/pose16.bin ...
@@ -284,6 +312,68 @@ elif arch == "dust3r":
                   load(f"{td}/conf_view2.bin", (H, W, 1))[..., 0]])
     c = load(f"{prefix}.conf.bin", (S, H, W))
     ok &= rep("conf", t, c, 0.100 * scale)
+elif arch == "moge2":
+    # monocular family (MoGe-2): NO pose. .local_points.bin is the camera-
+    # frame METRIC point map (force_projection rebuilds it from depth +
+    # intrinsics), .depth.bin the camera-z, .mask.bin the binary sigmoid>0.5
+    # validity, .intrinsics.bin the NORMALIZED 3x3 (fx/fy relative to W/H,
+    # cx=cy=0.5) recovered host-side, .scale.bin the exp(scale head) factor.
+    # Reference: spy_torch_moge2.py (fp32, apply_mask=False, S=1).
+    #
+    # THRESHOLD CALIBRATION (2026-12-07, gate frames = view 0 of
+    # /tmp/frames518.bin; worst floor over cpu/cuda/vulkan x 1.5 headroom):
+    #                        f16  (cpu / cuda / vulkan)        thr
+    #   local_points med_rel 0.00046 / 0.00109 / 0.00190   ->  0.0030
+    #   depth        med_rel 0.00039 / 0.00051 / 0.00206   ->  0.0032
+    #   mask         disagree 0.00006 / 0.00045 / 0.00222  ->  0.0034
+    #   intrinsics   rel      0.00008 / 0.00065 / 0.00023  ->  0.0010
+    #   scale        rel      0.00043 / 0.00121 / 0.00261  ->  0.0040
+    #                        q8_0 (cpu / cuda / vulkan)       thr
+    #   local_points med_rel 0.00192 / 0.01520 / 0.00189   ->  0.0230
+    #   depth        med_rel 0.00441 / 0.01977 / 0.00104   ->  0.0300
+    #   mask         disagree 0.00079 / 0.00124 / 0.00244  ->  0.0037
+    #   intrinsics   rel      0.00281 / 0.00471 / 0.00326  ->  0.0071
+    #   scale        rel      0.00177 / 0.01409 / 0.00309  ->  0.0212
+    # q8_0 does NOT follow the global 3x scale constant (CUDA's q8_0 point
+    # floor is 8x the f16 one, the mask is quant-independent), so the table is
+    # explicit per quant. The host-side focal/shift solve is a damped LM
+    # standing in for scipy least_squares(method='lm', ftol=1e-3); on
+    # identical inputs it matches scipy to rel 7e-6, so the intrinsics floor
+    # is input-noise amplification of the closed-form focal ratio, not a
+    # solver mismatch. The mask floor is the fraction of pixels sitting on
+    # the sigmoid == 0.5 contour.
+    td = REF or "/tmp/mapggml/ref/moge2"     # dir-style: <td>/local_points.bin ...
+    S = 1
+    n = np.fromfile(f"{prefix}.local_points.bin", np.float32).size // 3
+    H = W = int(round((n / S) ** 0.5))
+    # (points med_rel, depth med_rel, mask disagree, fx/fy rel, scale rel)
+    THR = {"f16": (0.0030, 0.0032, 0.0034, 0.0010, 0.0040),
+           "q8_0": (0.0230, 0.0300, 0.0037, 0.0071, 0.0212)}
+    tp, tdp, tm, ti, ts = THR.get(q, THR["f16"])
+    t = load(f"{td}/local_points.bin", (S, H, W, 3))
+    c = load(f"{prefix}.local_points.bin", (S, H, W, 3))
+    ok &= rep_rel("local_points", c, t, tp)
+    t = load(f"{td}/depth.bin", (S, H, W))
+    c = load(f"{prefix}.depth.bin", (S, H, W))
+    ok &= rep_rel("depth", c, t, tdp)
+    t = load(f"{td}/mask.bin", (S, H, W))
+    c = load(f"{prefix}.mask.bin", (S, H, W))
+    ok &= rep_rate("mask", c, t, tm)
+    t = load(f"{td}/intrinsics.bin", (S, 3, 3))
+    c = load(f"{prefix}.intrinsics.bin", (S, 3, 3))
+    ok &= rep_scalar("intrinsics fx", c[0, 0, 0], t[0, 0, 0], ti)
+    ok &= rep_scalar("intrinsics fy", c[0, 1, 1], t[0, 1, 1], ti)
+    ok &= rep_scalar("intrinsics cx", c[0, 0, 2], t[0, 0, 2], ti)
+    ok &= rep_scalar("intrinsics cy", c[0, 1, 2], t[0, 1, 2], ti)
+    ts_ = float(load(f"{td}/scale.bin")[0])
+    cs_ = float(load(f"{prefix}.scale.bin")[0])
+    ok &= rep_scalar("scale", cs_, ts_, ts)
+    # normal head: only when BOTH sides carry it (moge-2-vitl has none)
+    import os
+    if os.path.exists(f"{td}/normal.bin") and os.path.exists(f"{prefix}.normal.bin"):
+        t = load(f"{td}/normal.bin", (S, H, W, 3))
+        c = load(f"{prefix}.normal.bin", (S, H, W, 3))
+        ok &= rep("normal", c, t, 0.050 * scale)
 elif arch == "vggt":
     td = REF or "/tmp/vggt1b_torch"         # prefix-style: <td>.pose.bin ...
     t = load(f"{td}.pose.bin", (S, 9))

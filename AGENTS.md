@@ -15,16 +15,26 @@
 1. **Every change to third_party/ggml must go through a git patch**
    (`cpp_ggml/third_party/ggml-patches/NNNN-*.patch`, applied idempotently
    at CMake configure time by `scripts/apply_ggml_patches.sh`).
-   Hand-editing the vendored ggml sources is forbidden. Since 2026-11-27
-   the stack is THREE patches — `0001-ggml-generic-kernels` (kernels every
+   Hand-editing the vendored ggml sources is forbidden. Since 2026-12-08
+   the stack is SEVEN patches — `0001-ggml-generic-kernels` (kernels every
    model may execute), `0002-ggml-pi4-refiner-and-submconv` and
-   `0003-ggml-pi4-refiner-pool-and-tc-bias` (both pi4-only, CUDA-only);
+   `0003-ggml-pi4-refiner-pool-and-tc-bias` (both pi4-only, CUDA-only),
+   `0004-ggml-generic-pad-replicate` (generic, CUDA-only: a third
+   `GGML_OP_PAD` mode for REPLICATE rings, pitfall #48),
+   `0005-ggml-generic-f16-gemm-fp32-accum` (generic, CUDA-only, OPT-IN via
+   `MAPGGML_F16_GEMM_ACC32`: FP32 accumulation for F16 x F16 GEMMs,
+   pitfall #49),
+   `0006-ggml-generic-im2col-adjacent-iow` (generic, CUDA-only, BIT-EXACT:
+   one block owns 4 adjacent iow so the 9x window reuse reaches L1,
+   pitfall #50) and
+   `0007-ggml-generic-convt-gemm` (generic, CUDA-only, NOT bit-exact:
+   k==s==2 conv_transpose as 4 cuBLAS GEMMs + a phase scatter, pitfall #50);
    all are applied for every build, the split is organisational. The former 21
    per-lever patches are archived verbatim in
    `ggml-patches/archive-2026-11-27_per-lever/` (not applied); code comments,
    reports and this file still cite them as lever ids — the old-number ->
    new-patch table is `ggml-patches/README.md`. A NEW ggml change is appended
-   as `0004-<generic|pi4>-*.patch`; never hand-edit 0001/0002/0003
+   as `0008-<generic|pi4>-*.patch`; never hand-edit 0001..0007
    (regenerating them means re-running the line-level splitter documented in
    the README).
    Verification:
@@ -691,6 +701,144 @@ source of truth).
     path and must never be set for a gate run (e2e_gate_matrix.sh unsets it).
     Rule in one line: when ONE backend fails a tier the others pass, diff
     the backend's kernel path before touching thresholds.
+46. **CUDA F32 staging is numerically INERT for every weight consumed through
+    an F16-island helper — it is a perf lever, not an accuracy lever**
+    (pi4 q8_0 prefix attribution, 2026-12-08): of pi4's 366 quantized tensors,
+    **326** are bit-identical whether staged F32 or left in native int8,
+    because `w16()`/`w16s()` yields `f16(dequant(q8_0))` either way — staged
+    F32 the tensor is retyped at load (`finalize_f16_weights`), left quantized
+    it is dequantized+cast by an in-graph node. Staging them only moves the
+    cast out of the per-inference graph (245 island weights / 1 MB -> 371 /
+    529 MB at load), which is why `none` was the SLOWEST variant (163.98 ms)
+    while being bit-identical to `enc.blocks` (155.28 ms). Only `ref.network`
+    (geometry), `gdec.` and `shead.` were numerically active, and the metric
+    scale was fully determined by `{gdec., shead.}`. Two rules: (a) md5 the
+    output before attributing ANY accuracy delta to a staging prefix — an
+    inert prefix looks like "no effect" and an active one looks like "the
+    fix"; (b) `--f32-accuracy` is the exact-F32 evaluation of the q8_0 model
+    (every Q8_0-family weight dequantized per call in `lin()`, TF32 off), so
+    it separates ARITHMETIC noise from WEIGHT-quantization error: on these
+    frames it was the WORST variant (scale 0.00894 vs 0.00468) while the f32
+    weight tier reaches 0.00041 — i.e. the floor was the q8_0 weights, and no
+    staging choice can go below it. Also: an "inert" prefix is not free —
+    it still costs VRAM, and its real payoff is speed.
+47. **An F16-weight exclusion rule that matches a whole module prefix
+    silently drops the LARGEST conv** (moge2 F16 im2col, 2026-12-08): the
+    first pass excluded every tensor containing `.resamplers.`, which also
+    caught the resamplers' `.1.weight` — an ordinary 3x3 conv and the biggest
+    im2col in the graph (592x592) — leaving 17 F32 im2cols worth 10.4 ms, so
+    the lever measured 52.4 -> 52.5 ms and looked dead. Narrowing the rule to
+    `.resamplers.` + `.0.weight` (only the F32-only conv_transpose) took the
+    staged set 41 -> 62 weights and the A/B to -9.9% / -8.4%. When a staging
+    lever measures nothing, print the STAGED COUNT and re-profile before
+    concluding "no gain" — the count (41 vs 62) located the bug faster than
+    the timing did. Related: measure a staging A/B with a default-off
+    same-binary env knob (`MAPGGML_NO_F16CONV`, `MAPGGML_CUDA_DEQUANT_PREFIXES`)
+    and INTERLEAVE the rounds on an idle GPU; the earlier rebuild-based pair
+    was taken while the fleet gate occupied the GPU and was only good to ~1%.
+48. **A kernel's INSTANCE COUNT in an nsys table is a hypothesis, not an
+    attribution — dump the graph and read the shapes** (moge2 concat_cont,
+    2026-12-08): `concat_cont` showed 146 instances / 4.83 ms and was first
+    blamed on the neck's uv concat, but the source has exactly ONE
+    `ggml_concat` on the moge2 path. `vggt-cli --dot` settled it in one command
+    — `grep -c 'concat(x, y)'` = 146 and the shape histogram was all pad
+    intermediates (`[594,594,64]`, `[594,593,64]`, `[593,592,64]`, ... four per
+    conv3x3), i.e. `pad_replicate_moge` built each REPLICATE ring out of four
+    FULL-TENSOR concats + four edge conts (ggml's conv2d zero-pads). A ring at
+    level 4 is 90 MB, so the chain moved ~720 MB where one kernel moves 180 MB.
+    Two consequences worth keeping: (a) before adding an op for a hot helper,
+    check whether ggml already has the vehicle with a spare parameter —
+    `GGML_OP_PAD` already carried a mode in `op_params[8]` (0 zero, 1 circular),
+    so replicate was one more branch in `pad_f32` plus a thin
+    `ggml_pad_ext_replicate()` wrapper, no new op enum and no new .cu file
+    (patch 0004); (b) a NEW mode on an existing op is only safe on the backends
+    that implement it — CPU's pad is a zero/circular template pair and the
+    Vulkan shader reads `op_params[8]` as a boolean, so the builder keeps the
+    concat chain on both and only CUDA takes the fast path. A pure-gather
+    replacement must still be PROVEN equivalent, not assumed: all four outputs
+    hashed identically (`443999dc6929` / `02e4124f9eb2` / `9e7174dc51c3` /
+    `f80f24887955`), which is why the gate cells did not move at all.
+    144 -> 1 kernel, 4.83 ms -> 1.34 ms, q8_0 43.66 -> 40.16 ms (-8.0%).
+49. **A widened F16 weight is not a free accuracy choice, and cuBLAS's F16
+    GEMM accumulates in FP16** (moge2 f16 tier, 2026-12-08). `stage_weights()`
+    widens every GGUF-F16 tensor to F32 so the f16 tier is bit-identical to the
+    f32 tier — which silently swaps the F16 tensor-core path for **TF32**
+    (`cutlass s1688gemm`, 17.88 ms = 31.7% of moge2's f16 kernel time) and
+    rounds the activation to 10 mantissa bits instead of F16's 11. Keeping the
+    weights F16 is therefore the *more* precise operand — but it FAILED the gate
+    (lp 0.00488, fx 0.002731, scale 0.004778) because ggml pins
+    `CUBLAS_COMPUTE_16F` in `batched_mul_mat_traits<GGML_TYPE_F16>`, i.e. F16 x
+    F16 accumulates in **FP16**; upstream only escapes that through
+    `prefer_f32_output`, which fires on Volta/RDNA4/CDNA and never on SM 8.9.
+    Attribution by prefix proves it is the inner-product width, not the tensor
+    type: `shead.` alone (a small MLP) got BETTER, `bb.` (24 blocks of
+    1024/4096-wide linears) was the whole regression. With patch 0005's FP32
+    accumulator the same F16 weights reach lp 0.00016 / scale 0.000099 — **8x
+    better than the widened baseline AND faster** (f16 52.12 -> 46.21 ms,
+    -11.3%; buffer 1.27 -> 0.67 GB). Three traps inside that fix:
+    (a) **FP32 accumulation is NOT universally better — keep it opt-in.** pi4's
+    F16 island writes its dst F16 through 0001's `direct_out` path, and the same
+    patch moved its metric scale 0.00468 -> 0.01538 (3.3x worse); its gate floor
+    is calibrated against the FP16 accumulator. `MAPGGML_F16_GEMM_ACC32` is set
+    by `MoGe2Impl::configure_backend_env()` only.
+    (b) **`setenv` from the builder cannot reach an `inline static` data
+    member.** `static inline const T x = []{ getenv(...) }();` is dynamically
+    initialised *before* `main()`, so the opt-in never turns on and the tier
+    silently keeps the old numerics — which looks exactly like a FAIL. Use a
+    function with a function-local `static`. Related: a dependent
+    `traits::compute_type()` will not parse while another traits specialisation
+    exposes `compute_type` as a VARIABLE, so all three get a uniform
+    `get_compute_type()`.
+    (c) **cuBLAS silently downgrades the accumulator when C is F32.** Writing
+    the F32 dst directly out of an F16-operand / FP32-accumulate GEMM removes
+    the F16 `dst_temp` + `to_fp32_cuda` round trip (1.74 ms over 197 instances)
+    but selects `ampere_s1688gemm_fp16_..._tn` — a kernel WITHOUT the `f2f`
+    marker, i.e. FP16 accumulation again (lp 0.00016 -> 0.00144);
+    `CUBLAS_COMPUTE_32F_PEDANTIC` recovers only part. Read the `f2f` in the
+    kernel NAME before believing a cuBLAS compute type.
+50. **"At the bandwidth bound" is a claim about BYTES PER SECOND, not about a
+    kernel's share of the profile — and a k==s conv_transpose is a GEMM in
+    disguise** (moge2 f16 tier, 2026-12-08, patches 0006 + 0007). The
+    `im2col<float,__half>` 34.7% share had been read as "already at the
+    bandwidth bound, the store is F16". Dividing the dot-traced traffic
+    (4330.5 MB over 53 instances) by the measured 15.84 ms gives **273 GB/s**
+    on a ~1000 GB/s part — 27% of peak. Two things had to be measured before
+    the fix, and both falsified the obvious reading:
+    (a) **The store width was NOT the lever.** With `T=half` a warp stores 64 B
+    = 2 L2 sectors, so vectorising the store (V dst elements per thread — the
+    dst offset is affine in the index, so the V stores are contiguous) looked
+    like the fix. It reached only 388 GB/s, and `V=2/TP=2` was **slower** than
+    `V=1/TP=4` on every 3x3 shape (880 vs 741 us on the largest). The real
+    problem is that one block owns ONE `(iow, ioh)` and gathers 576 elements
+    spread over 64 channel planes 1.41 MB apart, so the 9x window reuse never
+    reaches L1. Giving a block 4 adjacent `iow` (s0==1 makes their taps
+    consecutive in the same cache line) is worth 2.4-2.9x on its own and is
+    **bit-exact** (md5 identical with and without `MAPGGML_NO_IM2COL_TP4`).
+    Always microbench V and TP independently — the intuition picked the wrong
+    one.
+    (b) **The k==s conv_transpose is 4 cuBLAS GEMMs, not a kernel.** With
+    k==s every output element is fed by exactly one input pixel, so the kernel
+    degenerates into a per-output-pixel `c_in` dot product with both operands
+    strided by a whole plane: 3.4 TFLOPS, 1/24 of cuBLAS. But
+    `oh = 2*ih+kh, ow = 2*iw+kw`, phase `p = kh*2+kw` makes
+    `O_p[co, pix] = sum_ci Wp[p][co, ci] * X[ci, pix]` a plain GEMM, and `X` is
+    ALREADY `[Cin, NP]` row-major in ggml order; only `W` needs a one-off
+    repack (its ne layout interleaves the phase into the fastest axis). 6.9x /
+    6.8x / 5.8x on the three moge2 shapes. The rewrite lives INSIDE the op
+    (pool buffers, no new ggml op) precisely because a 6-D interleave cannot be
+    expressed with ggml's 4-D views.
+    (c) **This one is NOT bit-exact and that is a gate decision, not a
+    detail.** The GEMM rounds `X` to F16 (the ks kernel kept it F32), so moge2
+    f16 CUDA fx moves 0.00027 -> 0.00079 against a 0.001 floor: headroom from
+    74% to 21%. Still 6/6 and 63/63 PASS. Do not "improve" it by keeping `X`
+    F32 — TF32 has 10 mantissa bits to F16's 11, so the F32-operand GEMM would
+    be LESS accurate as well as slower.
+    (d) **Alternating A/B runs are only trustworthy on a COLD GPU.** Three
+    interleaved rounds read 3.5-4.2 ms of noise on a hot part (53 C, 2730 MHz
+    vs 2565 idle); 10 symmetric rounds after a 2-minute cool-down gave a
+    0.02 ms spread and matched the microbench to 0.06 ms. Check
+    `nvidia-smi --query-gpu=temperature.gpu` before trusting a delta smaller
+    than the thermal headroom.
 
 ## 5. Debugging methodology (proven localization chain)
 

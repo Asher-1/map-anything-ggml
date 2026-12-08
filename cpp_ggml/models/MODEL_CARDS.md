@@ -1,24 +1,27 @@
 # Github: https://github.com/Asher-1/map-anything-ggml
 
-# MODEL CARDS — all seven supported models (ckpts, GGUF, accuracy, speed)
+# MODEL CARDS — all eight supported models (ckpts, GGUF, accuracy, speed)
 
 > This directory (`cpp_ggml/models/`) holds the official torch checkpoints
 > (`pytorch/<model>/`, conversion-only) and the GGUF files the C++ runtime
-> loads (`gguf/`): 7 architectures / 9 GGUF stems, 25 shipped files — each stem in
+> loads (`gguf/`): 8 architectures / 10 GGUF stems, 27 shipped files — each stem in
 > f16 + q8_0 plus ONE measured K-quant (q6_K for omega/pi3x/dust3r, q5_K for
-> pi3/mapanything); pi4/vggt-1b stop at q8_0. Since 2026-10-17 the runtime
+> pi3/mapanything); pi4/vggt-1b/moge2 stop at q8_0. Since 2026-10-17 the runtime
 > stages F16 weights as F32, so f16 is the accuracy tier everywhere and every
 > f32 GGUF (the six older models' and pi4's) was retired on 2026-11-28
 > (numeric duplicates at 2x size), together with the mapanything q6_K /
 > vggt-1b q5_K tiers; mapanything ships q5_K since the same day (a size tier,
-> §3.7) — local and on HuggingFace `Asher-1/map_anything_vggt` (27 files:
+> §3.7) — local and on HuggingFace `Asher-1/multi_view_recon` (27 files:
 > 25 GGUFs, README, .gitattributes).
 >
 > **Data dates: accuracy 2026-11-27 (mapanything q5_K 2026-11-28), gate matrix
 > 2026-11-28 (57/57 fleet PASS + 3/3 for the mapanything q5_K tier added later
 > that day), CUDA / Vulkan latency 2026-11-27 (mapanything 2026-11-28), CPU
 > latency 2026-11-28.** Every accuracy number was re-measured with the
-> official protocol on the current binary (ggml patch stack 0001-0003); the
+> official protocol on the current binary (ggml patch stack 0001-0007; 0004 is
+> the CUDA-only REPLICATE-pad mode, 0005 the opt-in FP32 accumulator for F16
+> GEMMs, 0006 the bit-exact im2col adjacent-iow tiling and 0007 the k==s
+> conv_transpose GEMM rewrite — all five used by moge2 alone); the
 > gate and the CPU latency were re-run after the CPU encoder dequant-staging
 > fix of 2026-11-28 (§4). What moved against the
 > 2026-10-06 edition of this document is listed in §8.
@@ -28,12 +31,17 @@
 > — no checkout required:
 > `https://github.com/Asher-1/map-anything-ggml/raw/main/cpp_ggml/benchmarks/charts/...`
 
-## 1. The seven models at a glance
+## 1. The eight models at a glance
 
 Accuracy = official MapAnything ETH3D protocol (130 sets, seed 777, 2 views,
 Wx336, two-sided vs the official PyTorch; lower is better except AUC@5).
 Speed = steady-state CUDA P50 latency vs the official torch fp32 baseline
 (RTX 4090, square 2-view inputs, desktop load present — not exclusive).
+
+**MoGe-2 (§3.10) is NOT in this table**: it is MONOCULAR, so the 2-view
+ETH3D protocol does not apply to it. It is gated on its own (6/6) and
+evaluated on the OFFICIAL MoGe harness (`--mg moge2`, 10 benchmarks / 7500
+images); its numbers, the paper-protocol pin and its speed table are in §3.10.
 
 | Model | Family / paradigm | pointmaps↓ | depth↓ | ATE↓ | AUC@5↑ | rot°↓ | metric scale↓ | CUDA q8_0 | vs torch | gate |
 |---|---|---|---|---|---|---|---|---|---|---|
@@ -682,16 +690,19 @@ f16 is within 0.1% of torch on every depth / cloud metric
   0.048321) — f32 is only a dev probe against the autocast-off torch
   reference and is regenerated on demand
   (`convert_pi4_to_gguf.py --outtype f32`). Both shipped files are on
-  HuggingFace `Asher-1/map_anything_vggt` next to the other models.
-- **Gate** (2026-11-28, 6/6 PASS on f16/q8_0 x CPU/CUDA/Vulkan; pose16 /
+  HuggingFace `Asher-1/multi_view_recon` next to the other models.
+- **Gate** (2026-12-08, 6/6 PASS on f16/q8_0 x CPU/CUDA/Vulkan; pose16 /
   local_points / metric-scale med_rel): f16 CPU 0.00459 / 0.00502 / 0.00906,
   CUDA 0.01455 / 0.01055 / 0.01870, Vulkan 0.00648 / 0.00749 / 0.00200; q8_0 CPU 0.00750 /
-  0.00665 / 0.00501 (conf 0.00531), CUDA 0.00216 / 0.01042 / 0.00682, Vulkan
-  0.00802 / 0.02317 / 0.02980 (the same log still carries the three f32
-  cells of the retired tier). The q8_0 CPU cell is the only one that moved
-  against the 2026-11-27 lev24 gate (pose16 0.01287 -> 0.00750, lp 0.01306 ->
-  0.00665, scale 0.01556 -> 0.00501): the CPU backend dequantizes the
-  `enc.blocks` weights to F32 at load (`Pi4Impl::cpu_dequant_prefixes`, §4).
+  0.00665 / 0.00501 (conf 0.00531), CUDA 0.00214 / 0.00945 / **0.00468**, Vulkan
+  0.00802 / 0.02317 / 0.02980. The q8_0 CPU cell moved against the 2026-11-27
+  lev24 gate (pose16 0.01287 -> 0.00750, lp 0.01306 -> 0.00665, scale 0.01556 ->
+  0.00501): the CPU backend dequantizes the `enc.blocks` weights to F32 at load
+  (`Pi4Impl::cpu_dequant_prefixes`, §4). The q8_0 **CUDA** cell moved on
+  2026-12-08 when `Pi4Impl::cuda_dequant_prefixes()` replaced the all-or-nothing
+  staging: scale 0.00682 -> 0.00468 (i.e. it now matches the CPU floor, 0.00501),
+  lp 0.01042 -> 0.00945, pose16 0.00216 -> 0.00214; RESULTS §13.1-13.2 has the
+  per-prefix attribution and the reason the scale floor is weight-bound.
   **K tier stops at q8_0**: q6_K's metric-scale rel
   reaches 0.12 (5-13x the f32 floor) and pose16 max 0.16-0.23 — a metric
   model cannot ship a 12% scale error (**q8_0 is the recommended quant**).
@@ -700,15 +711,21 @@ f16 is within 0.1% of torch on every depth / cloud metric
 
 | Metric | torch f32 | cpp f32 (retired) | cpp f16 | cpp q8_0 | cpp q6_K (not shipped) |
 |---|---|---|---|---|---|
-| pointmaps_abs_rel | 0.048321 | 0.048481 | **0.048071** | 0.047853 | 0.049953 |
+| pointmaps_abs_rel | 0.048321 | 0.048481 | **0.048071** | 0.047852 | 0.049953 |
 | z_depth_abs_rel | 0.037086 | 0.037015 | 0.036774 | **0.036651** | 0.037540 |
 | pose_ate_rmse | 0.011890 | 0.011859 | 0.011814 | **0.011751** | 0.012421 |
 | pose_auc_5 (x100) | 63.846 | 63.846 | 63.692 | 63.846 | 61.385 |
 | rot_err_deg | 1.347 | 1.299 | 1.350 | 1.302 | 1.409 |
-| metric_scale_abs_rel | 0.197143 | 0.202741 | 0.207679 | 0.208470 | 0.207448 |
+| metric_scale_abs_rel | 0.197143 | 0.202741 | 0.207679 | 0.208358 | 0.207448 |
 
+  The q8_0 column is the 2026-12-08 re-run on the ALLBUT staging
+  (`bench_official_eth3d_pi4_q8_0_cudaprefix.md`); against the all-staged build
+  only `metric_scale_abs_rel` (0.208470 -> 0.208358), `pointmaps_abs_rel`
+  (0.047853 -> 0.047852), `pointmaps_inlier_thres_103` (0.692205 -> 0.692197)
+  and `center_err` (3.283158 -> 3.283223) move, all in the 6th decimal.
   The remaining metric_scale +2.8% is the official bf16 autocast's own
   offset (the f32 probe's raw scale matches torch fp32 to 0.09%).
+
 - **Real-scene reconstruction** (courtyard, window [5,0], 512x336):
 
 | metric | torch | f16 | q8_0 |
@@ -736,6 +753,14 @@ f16 is within 0.1% of torch on every depth / cloud metric
 | Vulkan | — | 219.0 (0.84x) | **189.9 (0.97x)** | 187.7 (0.98x) |
 | CPU | — | 14752 | 14633 | 14827 |
 
+  2026-12-08 re-measurement in one idle session (torch re-run in the SAME
+  session, `results/pi4/ab/bench_torch_pi4_cuda_2026-12-08.json`): torch fp32
+  **179.3 ms**,
+  cpp q8_0 **152.57 ms (1.18x)**, f16 152.39 ms. The 11-27 row above was a
+  heavier session — compare tiers within a session, not across. In the same
+  12-08 session the staging variants are q8_0 152.57 (ALLBUT, shipped) /
+  155.28 (`enc.blocks` only) / 163.98 (`none`, native int8), i.e. the CUDA
+  staging buys 11.4 ms (7.5%) and costs 1.07 GB of VRAM (0.89 -> 1.96 GB).
   torch fp32 + tracking heads: 593.1 ms. The first port took 2416.7 ms on
   CUDA; the 2026-11-26/27 optimization series (lev14-lev24, fused sparse
   gather+GEMM, device-built index tables, cuBLAS direct F16 output, pool
@@ -743,6 +768,16 @@ f16 is within 0.1% of torch on every depth / cloud metric
   The largest remaining stage is the refiner (~64 ms), now compute-bound;
   full per-lever A/B history:
   [`benchmarks/charts/pi4/pi4_report.md`](https://github.com/Asher-1/map-anything-ggml/blob/main/cpp_ggml/benchmarks/charts/pi4/pi4_report.md).
+
+- **Do NOT set `MAPGGML_F16_GEMM_ACC32` for pi4** (ggml patch 0005). pi4's F16
+  activation island writes its dst F16 through patch 0001's `direct_out` path,
+  and moving THAT GEMM from FP16 to FP32 accumulation measured **3.3x worse**
+  on the metric scale (0.00468 -> 0.01538) and lp 0.00945 -> 0.01332 on the
+  kart gate frames — the opposite of what the same patch does for moge2,
+  whose F16 GEMMs write an F32 dst. The gate floor is calibrated against the
+  FP16 accumulator, and the scale target here is a CPU match (0.00501), so
+  pi4 keeps the upstream default; `Pi4Impl` deliberately does not override
+  `configure_backend_env()`. RESULTS §13.6 has the full attribution.
 
 ![pi4 recon depth](https://github.com/Asher-1/map-anything-ggml/raw/main/cpp_ggml/benchmarks/charts/pi4/recon_depth_comparison.png)
 
@@ -757,6 +792,208 @@ f16 is within 0.1% of torch on every depth / cloud metric
 ![pi4 parity](https://github.com/Asher-1/map-anything-ggml/raw/main/cpp_ggml/benchmarks/charts/pi4/parity_scatter.png)
 
 ![pi4 pose heatmap](https://github.com/Asher-1/map-anything-ggml/raw/main/cpp_ggml/benchmarks/charts/pi4/pose_error_heatmap.png)
+
+### 3.10 moge2 (Ruicheng/moge-2-vitl — MONOCULAR, the 4th output contract)
+
+- **ckpt**: `pytorch/moge2/model.pt` (1.3 GB, 483 tensors, official
+  `Ruicheng/moge-2-vitl`; **not** the `-normal` repo — this checkpoint has no
+  normal head)
+- **Paradigm**: DINOv2 ViT-L/14 encoder with taps + ConvStack neck and two
+  heads (points / mask) + a CLS-token scale MLP; the intrinsics are recovered
+  HOST-side (`recover_focal_shift` on a 64x64 nearest downsample, then
+  `force_projection`) exactly like the official `infer()`
+- **Default resolution**: 518 (patch 14, 37x37 grid); **monocular — S must be 1**
+  (the builder hard-fails otherwise). `--out-size <H> <W>` resizes the head
+  output to the ORIGINAL image size, which is what the official `infer()` does.
+- **Outputs** (the repo's **fourth** contract family; file names as in
+  `src/cli.cpp`): `.local_points.bin` (metric camera-frame pointmap rebuilt by
+  force_projection), `.depth.bin` (camera-z), `.mask.bin` (binary sigmoid > 0.5
+  validity), `.intrinsics.bin` (NORMALIZED 3x3: fx/fy relative to W/H,
+  cx = cy = 0.5), `.scale.bin` (exp of the scale head). **No pose**
+  (`meta.json` records `layout.pose = "none"`).
+- **Use cases**: single-image metric geometry — metric pointmap, metric depth,
+  validity mask and camera FOV from one image
+- **GGUF**: f16 0.70 GB / q8_0 0.41 GB (576 tensors: 147 F16 + 429 F32 in f16;
+  147 Q8_0 + 429 F32 in q8_0). **No K tier** — q8_0 is the size tier.
+- **Gate** (2026-12-08, **6/6 PASS**; `benchmarks/results/moge2/gate_matrix_moge2_2026-12-08g.txt`,
+  fleet log `results/gate_matrix_fleet_2026-12-08g.log` = 63/63):
+
+| quant | backend | local_points med_rel | depth med_rel | mask disagree | intrinsics fx rel | scale rel |
+|---|---|---|---|---|---|---|
+| f16 | CPU | 0.00046 | 0.00039 | 0.00006 | 0.00008 | 0.00043 |
+| f16 | CUDA | **0.00028** | **0.00062** | 0.00038 | 0.00079 | **0.00010** |
+| f16 | Vulkan | 0.00190 | 0.00206 | 0.00222 | 0.00023 | 0.00261 |
+| q8_0 | CPU | 0.00192 | 0.00441 | 0.00079 | 0.00281 | 0.00177 |
+| q8_0 | CUDA | 0.01526 | 0.02040 | 0.00127 | 0.00529 | 0.01409 |
+| q8_0 | Vulkan | 0.00189 | 0.00104 | 0.00244 | 0.00326 | 0.00309 |
+
+  Thresholds are per-quant and calibrated to this model's own noise floor
+  (x1.5 headroom, written into `cmp_gate_matrix.py`'s moge2 comment): q8_0 does
+  NOT follow the global 3x scale constant — CUDA's q8_0 point floor is 8x the
+  f16 one while the mask floor is quant-independent. The two CUDA cells moved
+  through five builds on 12-08: F16 im2col (RESULTS §13.3) took f16 depth
+  0.00051 -> 0.00170 and q8_0 depth 0.01977 -> 0.02040; patch 0004 (replicate
+  pad) moved neither (bit-exact); patch 0005 (F16 weights kept F16 + FP32
+  accumulation, RESULTS §13.6) took f16 lp 0.00130 -> 0.00016, depth 0.00170
+  -> 0.00012 and scale 0.001209 -> 0.000099, and q8_0 0.02040 -> 0.02022;
+  patch 0006 (im2col adjacent-iow tiling, RESULTS §13.7.1) moved neither
+  (bit-exact, md5 identical); patch 0007 (k==s conv_transpose as GEMMs,
+  RESULTS §13.7.2) costs f16 lp 0.00016 -> 0.00028, depth 0.00012 -> 0.00062 and
+  fx 0.00027 -> 0.00079 (the F16 rounding of the GEMM input — the ONE precision
+  cost of the round, and the fx cell is now at 79% of its 0.001 floor), while
+  q8_0 is unchanged to four decimals. CPU and Vulkan are bit-for-bit unchanged
+  by all five (all CUDA-only).
+- **Official protocol** — this model is NOT on the 130-set multi-view ETH3D
+  protocol above (it takes one image); it is evaluated on the **official MoGe
+  harness** (`scripts/bench_moge_official.py`, `--mg moge2`,
+  `resolution_level=9`, 10 benchmarks / 7500 images, two-sided). **Both quant
+  tiers were run on the identical protocol** (the q8_0 row re-runs only the cpp
+  side and merges against the unchanged `torch_full.json`):
+
+| tier | rows | median \|delta\| | max \|delta\| | rows > 1e-2 | worst NON-`fov_x` |
+|---|---|---|---|---|---|
+| f16 | 191 | 6.7e-5 | 0.047 | 15 (all `fov_x`) | 0.0038 |
+| q8_0 | 191 | 1.4e-4 | 0.125 | 19 (all `fov_x`) | 0.0067 |
+
+  Every group degrades 1.3-2.7x from f16 to q8_0 and **no non-`fov_x` row
+  exceeds 0.0067**; the rows above 1e-2 are all `fov_x` and sit inside that
+  metric's own noise band (see the report).
+- **Paper protocol**: `--mg moge2` IS the paper's metric set and
+  `resolution_level=9` its protocol, so the same run is the paper protocol.
+  Seven-metric-dataset means vs arXiv 2507.02546: metric point Rel **8.163**
+  (paper 8.19) and inlier delta1 **93.598** (paper 93.6); boundary F1 r1 on
+  iBims-1 **18.49** (paper 17.9). Paper column provenance: alphaXiv's AI
+  overview (secondary source — arXiv's HTML/PDF endpoints timed out on every
+  fetch); the torch/cpp columns are locally measured on both sides.
+- **Real-scene reconstruction** (`scripts/compare_reconstruction_moge.py`,
+  CUDA, f16 / q8_0 vs the official torch fp32 on the SAME pixels; four aspect
+  ratios, three of them through the non-square `--out-size` path):
+
+| case | f16 depth med_rel | f16 points med_rel | f16 mask disagree | f16 fx rel | q8_0 depth med_rel |
+|---|---|---|---|---|---|
+| NYUv2/00000 square 518 | 0.00018 | 0.00011 | 0.000000 | 0.00025 | 0.00178 |
+| NYUv2/00000 native 464x624 (grid 52x70) | 0.00167 | 0.00474 | 0.000000 | 0.00362 | 0.00631 |
+| KITTI native 375x1242 (grid 33x109) | 0.00071 | 0.00138 | 0.000021 | 0.00149 | 0.00096 |
+| ETH3D/courtyard native 1365x2048 (grid 49x73) | 0.00551 | 0.00432 | 0.000000 | 0.00169 | 0.00580 |
+| assets/teaser.png square 518 | 0.00487 | 0.00306 | 0.000559 | 0.00190 | 0.07458 |
+
+  Re-run 2026-12-08 on the final build (patch stack 0001-0007). The f16 depth
+  column across the day's builds: 12-07 `0.00021 / 0.00186 / 0.00066 / 0.00565 /
+  0.00199`, F16 im2col `0.00016 / 0.00194 / 0.00085 / 0.00564 / 0.00331`,
+  replicate pad (bit-exact) unchanged from that, patch 0005
+  `0.00012 / 0.00157 / 0.00068 / 0.00541 / 0.00452`, patches 0006+0007
+  `0.00018 / 0.00167 / 0.00071 / 0.00551 / 0.00487`. 0006 is bit-exact; 0007's
+  F16 rounding of the conv_transpose input costs +0.00006..+0.00035 on this
+  column. q8_0 unchanged to 3 decimals except ETH3D (0.00464 -> 0.00580).
+  The teaser row is the model's OOD stress case (q8_0 0.074 vs 0.0018 on
+  NYUv2 at the same resolution). `scripts/diag_moge2_teaser.py` proves the
+  mechanism: the official `infer()` computes `depth = (z_raw + shift) *
+  metric_scale` and `metric_scale` never sees the recovered intrinsics, so the
+  whole excess is one global scalar. Dividing each side's `metric_scale` out
+  drops the q8_0 depth med_rel from 0.0740 to **0.0097**, and removing a
+  constant offset takes it to 0.00049; the mask inside/outside split
+  (0.0740 / 0.0742), the near-white/non-white split (0.0736 / 0.0743) and
+  `|z - depth| = 0` rule out the mask boundary, the background and
+  `force_projection`. Fake-quantizing only the `shead.*` weights explains
+  **3.0%** of the scale error (2.24 MB of 411.6 MB, 0.54% of the file), so
+  excluding them from quantization would not help — 97% is q8_0 noise already
+  in the CLS token, amplified by `exp()`. On ordinary frames the same q8_0
+  scale rel is 0.00036 / 0.00125 / 0.00289 (NYUv2 / KITTI / ETH3D): teaser is a
+  16-128x outlier on the same mechanism, not a defect. See RESULTS §12.7.
+- **Speed** (518x518 S=1, P50; CUDA/Vulkan warmup 3 / repeats 10, CPU 1/3;
+  `bench_torch_pi3x.py --arch moge2` times the FULL official `infer()` =
+  encoder + heads + scipy focal/shift + force_projection, i.e. exactly what
+  the C++ `run()` covers):
+
+| Backend | torch fp32 | f16 | q8_0 |
+|---|---|---|---|
+| CUDA | 45.7 ms | 67.2 (1.47x) | **58.1 (1.27x)** |
+| Vulkan | — | 58.7 (1.29x) | **57.8 (1.27x)** |
+| CPU | 2167.9 ms | **2635.8 (1.22x)** | 2693.9 (1.24x) |
+
+  That table is the **pre-F16-im2col** build (12-07). The shipped build stages
+  the ConvStack weights F16 on CUDA (`f16_weight_prefixes()`), which was 31.3%
+  of the kernel time as `im2col_kernel<float,float>`; same-session 12-08
+  measurement, torch re-run in the SAME session:
+
+| Backend | torch fp32 | f16 | q8_0 |
+|---|---|---|---|
+| CUDA | 45.07 ms | **31.67 (1.42x)** | **29.16 (1.55x)** |
+| Vulkan | — | 57.36 | 56.65 |
+
+  (Five alternating rounds, GPU idle, min of the per-process p50s; the spread
+  was 31.67..31.73 / 29.16..29.19 / 45.07..45.85 ms. The CUDA row is the
+  shipped build with the patch stack 0001-0007.)
+
+  Five independent CUDA levers, each with its own same-binary A/B (interleaved
+  rounds, GPU idle):
+  - `f16_weight_prefixes()` — F16 im2col island (`MAPGGML_NO_F16CONV`):
+    q8_0 43.65 vs 48.42 ms (**-9.9%**), f16 51.87 vs 56.62 ms (**-8.4%**).
+  - `ggml_pad_ext_replicate` (ggml patch **0004**, `MAPGGML_NO_PADREP`) — one
+    kernel replaces the REPLICATE ring's four full-tensor concats: q8_0 40.16 vs
+    43.66 ms (**-8.0%**), f16 48.45 vs 51.97 ms (**-6.8%**). Bit-exact (all
+    four outputs hash identically), so the gate cells do not move.
+    See RESULTS §13.3 / §13.5.
+  - `f16_native_prefixes()` + ggml patch **0005** (`MAPGGML_NO_F16NATIVE` /
+    `MAPGGML_NO_F16ACC32`) — keep the f16 GGUF's 147 F16 linears F16 instead of
+    widening them to F32 (which forced the TF32 GEMM, 17.88 ms = 31.7% of the
+    f16 tier), and accumulate F16 x F16 in FP32: f16 46.21 vs 52.12 ms
+    (**-11.3%**), q8_0 44.26 vs 45.58 ms (-2.9%). It also makes the f16 tier
+    **8x more accurate** (lp 0.00130 -> 0.00016, scale 0.001209 -> 0.000099)
+    and halves the weight buffer (1.27 -> 0.67 GB). The opt-in is
+    `MAPGGML_F16_GEMM_ACC32`, set by `MoGe2Impl::configure_backend_env`;
+    pi4 must NOT set it (see the pi4 card). See RESULTS §13.6.
+  - ggml patch **0006** (`MAPGGML_NO_IM2COL_TP4`) — adjacent-iow tiling of the
+    im2col kernel: f16 43.3 -> 35.3 ms (**-18.5%**), q8_0 40.8 -> 32.9 ms
+    (**-19.6%**). **Bit-exact** (all four outputs hash identically with and
+    without it). The im2col share had been read as "already at the bandwidth
+    bound"; dividing the traced traffic by the measured time gives 273 GB/s,
+    27% of the part's peak, so it was a read-reuse problem all along.
+    See RESULTS §13.7.1.
+  - ggml patch **0007** (`MAPGGML_NO_CONVT_GEMM`) — the k==s conv_transpose as
+    four cuBLAS GEMMs: q8_0 32.76 -> 29.37 ms (**-3.39 ms**), f16 37.71 ->
+    33.51 ms (**-4.20 ms**). NOT bit-exact (the GEMM input is rounded to F16);
+    the moge2 f16 CUDA fx cell moves 0.000265 -> 0.000789 against a 0.001
+    floor, i.e. the headroom drops from 74% to 21%. See RESULTS §13.7.2.
+
+  Against the official torch `infer()` both tiers are now well ahead of
+  upstream: q8_0 **1.55x**, f16 **1.42x**; the 12-07 build was 1.27x slower
+  (58.1 ms) and the 0005 build only reached parity (0.998x / 0.939x).
+  CPU is unchanged by any of the five (all are CUDA-only).
+
+- **Known limitations**: (a) fixed 518x518 training grid for `pos_embed`
+  (bilinear + the bicubic `interpolate_offset` path is out of scope; the
+  non-square grids above are exact because the patch grid is recomputed);
+  (b) no normal head — if a checkpoint carries `normal_head` the converter
+  keeps the weights and flags `has_normal_head`, the builder does not
+  implement it; (c) `fov_x` is a REFERENCE metric, not a gate: the official
+  metric itself notes that fair FOV evaluation needs random augmentation, and
+  the focal/shift solve amplifies ordinary fp noise ~20x; (d) `metric_scale`
+  is a single global multiplier, so q8_0 CLS-token noise lands 1:1 on the whole
+  output — worst observed 6.4% on the OOD `assets/teaser.png` (RESULTS §12.7).
+  The mitigation was **measured on 12-08 and not shipped**: staging the encoder
+  as F32 on CUDA (`MAPGGML_CUDA_DEQUANT_PREFIXES=bb.`) cuts the scale error
+  7.7x (0.014087 -> 0.001837, depth 0.02040 -> 0.00467) but costs 22.8%
+  latency (43.65 -> 53.62 ms, i.e. 1.19x slower than torch), so it trades away
+  the speed parity the model now has. It stays available as an opt-in knob.
+  (Measured against the §13.3 build; the shipped build is 40.16 ms, so the
+  absolute cost is larger, the ratio is the same.)
+- **Report**: [benchmarks/charts/moge2/moge2_report.md](https://github.com/Asher-1/map-anything-ggml/blob/main/cpp_ggml/benchmarks/charts/moge2/moge2_report.md)
+  (includes the `fov_x` root-cause analysis and the solver fix).
+
+![moge2 recon depth](https://github.com/Asher-1/map-anything-ggml/raw/main/cpp_ggml/benchmarks/charts/moge2/recon_depth_comparison.png)
+
+![moge2 recon pointcloud](https://github.com/Asher-1/map-anything-ggml/raw/main/cpp_ggml/benchmarks/charts/moge2/recon_pointcloud_comparison.png)
+
+![moge2 recon mask](https://github.com/Asher-1/map-anything-ggml/raw/main/cpp_ggml/benchmarks/charts/moge2/recon_mask_comparison.png)
+
+![moge2 latency](https://github.com/Asher-1/map-anything-ggml/raw/main/cpp_ggml/benchmarks/charts/moge2/e2e_latency_bar.png)
+
+![moge2 quant pareto](https://github.com/Asher-1/map-anything-ggml/raw/main/cpp_ggml/benchmarks/charts/moge2/quant_pareto_3d.png)
+
+![moge2 parity](https://github.com/Asher-1/map-anything-ggml/raw/main/cpp_ggml/benchmarks/charts/moge2/parity_scatter.png)
+
+![moge2 local_points heatmap](https://github.com/Asher-1/map-anything-ggml/raw/main/cpp_ggml/benchmarks/charts/moge2/pose_error_heatmap.png)
 
 ## 4. Quantization formats and the gate
 

@@ -3,7 +3,9 @@
 # (p9b full-fleet regression, 2026-11-23). CPU system torch (2.13.0+cpu) —
 # the spy scripts auto-fall back to CPU; the launcher gate has historically
 # passed with CPU-generated refs. Frames MUST match e2e_gate_matrix.sh:
-# N-view families /tmp/frames518.bin, dust3r/omega /tmp/frames512.bin.
+# N-view families /tmp/frames518.bin, dust3r/omega /tmp/frames512.bin,
+# moge2 /tmp/frames518_s1.bin (view 0 of /tmp/frames518.bin — derived here
+# exactly the way the matrix derives it).
 # mapanything additionally needs the dinov2 hub REPO cached at
 # ~/.cache/torch/hub/facebookresearch_dinov2_main (git clone --depth 1
 # https://github.com/facebookresearch/dinov2; the spy forces
@@ -34,4 +36,15 @@ log omega
 python3 scripts/dump_torch_stages.py models/pytorch/vggt-omega/vggt_omega_1b_512.pt \
   /tmp/frames512.bin 512 512 2 /tmp/vggt_stages_512 \
   > /tmp/regen_omega.log 2>&1 && echo OMEGA_OK || echo OMEGA_FAIL
+
+log moge2
+python3 -c '
+import numpy as np
+r = 518; n = 3 * r * r
+a = np.fromfile("/tmp/frames518.bin", dtype=np.float32)
+assert a.size == 2 * n, a.size
+a[:n].tofile("/tmp/frames518_s1.bin")
+' && python3 scripts/spy_torch_moge2.py /tmp/frames518_s1.bin 518 518 1 \
+  /tmp/mapggml/ref/moge2 > /tmp/regen_moge2.log 2>&1 \
+  && echo MOGE2_OK || echo MOGE2_FAIL
 echo REGEN_DONE

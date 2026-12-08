@@ -78,6 +78,34 @@ f32 / f16 / q8_0 / q6_K (q5_K removed 2026-09-30, dominated by q6_K).
 | MASt3R matching head | separate repo (naver/mast3r) | out of scope for this model (components already paved for M6+) |
 | demo/Gradio/visualization | `demo_gradio.py`, `visual_util.py` | N/A (demo layer, not core inference) |
 
+## 5a. moge2 (microsoft/MoGe, third_party/moge-src) — MoGe-2 vitl
+
+First **monocular** family in the repo: a DINOv2 ViT-L/14 encoder with taps +
+a pure-convolution ConvStack neck/heads and a **host-side** intrinsics
+recovery. Output contract family #4 (`.local_points` / `.depth` / `.mask` /
+`.intrinsics` / `.scale`, NO pose).
+
+| Official feature | Official location | C++ status |
+|---|---|---|
+| DINOv2 ViT-L/14 encoder, `get_intermediate_layers(n=[5,11,17,23], norm=True)` | `moge/model/modules/dinov2_encoder.py`, `dinov2/models/vision_transformer.py` | ✅ `encoder_moge()` — taps at block indices 5/11/17/23, each through `bb.norm`, patch rows only (vitl14 has no register tokens), last tap's cls row feeds the scale head |
+| `output_projections` 1x1 per tap, **summed** | `dinov2_encoder.py:60` | ✅ `encproj.N` conv1x1 + `ggml_add` |
+| ConvStack neck: per-level 1x1 input block -> (+ running x) -> ResidualConvBlocks -> 1x1 output block -> resampler | `moge/model/modules/conv_stack.py` | ✅ `conv_stack()` |
+| ResidualConvBlock `[norm, act, conv3x3(replicate), norm, act, conv3x3(replicate)] + skip` | same file | ✅ `res_block_moge()` — `in_norm`/`hidden_norm` come from GGUF metadata (this ckpt: both `none`); replicate pad materialized with views + concat |
+| Resampler `conv_transpose` = `Sequential(ConvTranspose2d(k=s=2), Conv2d 3x3 replicate)`; `bilinear` = `Sequential(Upsample(align_corners=False), Conv2d 3x3 replicate)` | same file | ✅ `resampler_moge()` — **both** layers; the second conv3x3 is the one that is easy to miss (the ConvTranspose weight is NOT broadcast after training) |
+| uv pyramid `normalized_view_plane_uv(base_w*2^l, base_h*2^l, aspect_ratio)` | `moge/utils/geometry_torch.py:43` | ✅ `fill_uv()` — ggml `{w,h,2}` is **plane-separated** (channel 0 = u over `[0,w*h)`, channel 1 = v over `[w*h,2*w*h)`) |
+| points / mask / scale heads | `moge/model/v2.py` | ✅ `phead` / `mhead` ConvStacks + `shead` MLP on the cls token |
+| Head-output resize to the ORIGINAL image size | `v2.py` `forward()` (`F.interpolate(..., align_corners=False, antialias=False)`) | ✅ `ggml_interpolate` (pixel-offset 0.5 == torch `align_corners=False`), target overridable with `--out-size h w` (the encoder input is the patch-grid size, which is NOT the original size) |
+| `_remap_points` (`exp` / `sinh` / `sinh_exp` / `linear`) | `v2.py` | ✅ host, kind read from GGUF metadata |
+| `recover_focal_shift` (64x64 nearest downsample + scipy `least_squares(method='lm', ftol=1e-3, x0=0)`) | `moge/utils/geometry_torch.py`, `geometry_numpy.py` | ✅ host-side C++ damped LM on the same scalar residual vector (`lm_shift()`), with an **ANALYTIC** gradient and Gauss-Newton Hessian (`JᵀJ >= 0` by construction). Matches scipy on 23/23 ETH3D samples (`scripts/diag_moge2_fov.py`, `benchmarks/results/moge2/fov_diag.json`), so the gate's intrinsics floor is input noise, not a solver mismatch. **2026-12-07 fix:** the first version used a finite-difference Hessian of the scalar cost (`h = 1e-6`) floored with `std::max(..., 1e-12)`; the second difference of a cost of order 1 is `~H·1e-12` against `~1e-15` of cost rounding, so on some images the estimate landed `<= 0` and the floor turned it into a `~1e13` step — every trial rejected, `lambda > 1e12`, `shift` left at 0 (cost ~1000x the optimum, `fov_x` off by 15-18 deg). This was the entire `fov_x` tail of the official bench; see `benchmarks/RESULTS.md` §12.4 |
+| `fx/fy` + `intrinsics_from_focal_center(fx, fy, 0.5, 0.5)`, `depth = z + shift`, `force_projection`, `x exp(scale)` | `v2.py` `infer()` | ✅ host, same formulas |
+| `apply_mask` (+inf outside the mask) | `v2.py` `infer()` | N/A — the CLI emits the unmasked maps plus the binary `.mask.bin`; the official eval baseline also runs `apply_mask=False` |
+| normal head | `normal_head` | ❌ `moge-2-vitl` has none (converter keeps the weights + a metadata flag if a `*-normal` ckpt is ever converted; the builder does not implement it) |
+| Variable `num_tokens` / `resolution_level` | `v2.py` | ✅ any patch-multiple H/W (pos_embed bicubic + `interpolate_offset=0.1`, `antialias=False`); the official `round()` grid formula is reproduced in `benchmarks/baselines/mapggml_cpp_moge2.py` |
+| fp16 autocast | model side | N/A (C++ backends have their own precision semantics, calibrated by the f16/q8_0 gate) |
+
+Weight variants: `Ruicheng/moge-2-vitl` converted in f16 / q8_0 (0.70 / 0.41 GB,
+576 tensors: 147 quantized Linear + 429 float conv/GN/LN/embeddings).
+
 ## 6. Cross-model metric comparison (official MapAnything ETH3D protocol, seed 777, 2 views)
 
 Absolute accuracy on the official torch side under the same protocol (the

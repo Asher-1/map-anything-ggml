@@ -36,14 +36,18 @@ QUANT_ORDER = ["f32", "f16", "q8_0", "q6_K", "q5_K"]
 SHIPPED = {"vggt_omega": ["f16", "q8_0", "q6_K"], "pi3": ["f16", "q8_0", "q5_K"],
            "pi3x": ["f16", "q8_0", "q6_K"], "vggt": ["f16", "q8_0"],
            "mapanything": ["f16", "q8_0", "q5_K"], "dust3r": ["f16", "q8_0", "q6_K"],
-           "pi4": ["f16", "q8_0"]}
+           "pi4": ["f16", "q8_0"], "moge2": ["f16", "q8_0"]}
 QCOLOR = {"f32": "#8c564b", "f16": "#ff7f0e", "q8_0": "#2ca02c",
           "q6_K": "#9467bd", "q5_K": "#d62728"}
 GGUF_RES = {"vggt_omega": 512, "pi3": 518, "pi3x": 518, "vggt": 518,
-            "mapanything": 518, "dust3r": 512, "pi4": 512}
+            "mapanything": 518, "dust3r": 512, "pi4": 512, "moge2": 518}
+# views each arch is gated/benched at. Everything except MoGe-2 is multi-view
+# (S=2); MoGe-2 is MONOCULAR, so its latency JSONs carry S=1 and must not be
+# filtered out by the S=2 baseline rule below.
+ARCH_S = {"moge2": 1}
 GGUF_STEM = {"vggt_omega": "vggt-omega", "pi3": "pi3", "pi3x": "pi3x",
              "vggt": "vggt-1b", "mapanything": "mapanything",
-             "dust3r": "dust3r", "pi4": "pi4"}
+             "dust3r": "dust3r", "pi4": "pi4", "moge2": "moge2"}
 # gguf filename stem differs from the results/charts dir name for omega
 # (files are vggt-omega-1b-512-<q>.gguf, dirs are vggt-omega/)
 GGUF_FILE = {"vggt_omega": "vggt-omega-1b-512"}
@@ -80,7 +84,8 @@ def chart_latency(lat, torch_refs, out, arch):
             t.set_rotation(15)
     ax.set_ylabel("inference latency, ms (P50, log)")
     ax.set_title(f"{arch} inference latency — official PyTorch vs cpp_ggml "
-                 f"backends x quantizations ({GGUF_RES[arch]}x{GGUF_RES[arch]} S=2)")
+                 f"backends x quantizations ({GGUF_RES[arch]}x{GGUF_RES[arch]} "
+                 f"S={ARCH_S.get(arch, 2)})")
     fig.tight_layout()
     fig.savefig(out, dpi=130)
     plt.close(fig)
@@ -247,6 +252,15 @@ SPECS = {
         [("pose", (2, 16)), ("local_points", (2, 512, 512, 3)),
          ("conf", (2, 512, 512))],
         "pose16", "local_points"),
+    # moge2: MONOCULAR (S=1), NO pose and NO conf head — the outputs are the
+    # metric point map, the camera-z depth and the binary validity mask. The
+    # heatmap/pareto keys reuse local_points like dust3r does (cmp_gate_matrix
+    # prints it as a max/med_rel row; mask/intrinsics/scale use the disagree /
+    # scalar printers and are therefore not parseable by parse_gate_log).
+    "moge2": (
+        [("local_points", (1, 518, 518, 3)), ("depth", (1, 518, 518))],
+        [("local_points", (1, 518, 518, 3)), ("depth", (1, 518, 518))],
+        "local_points", "local_points"),
 }
 
 
@@ -254,10 +268,10 @@ def main() -> None:
     ap = argparse.ArgumentParser()
     ap.add_argument("--arch", required=True,
                     choices=["vggt_omega", "pi3", "pi3x", "vggt",
-                             "mapanything", "dust3r", "pi4"],
+                             "mapanything", "dust3r", "pi4", "moge2"],
                     help="results/charts directory stem (vggt = vggt-1b; "
                              "vggt_omega = the 512 flagship, gates at 512; "
-                             "dust3r runs at 512)")
+                             "dust3r runs at 512; moge2 is monocular S=1)")
     ap.add_argument("--results", default="")
     ap.add_argument("--out", default="")
     ap.add_argument("--gate-log", default="",
@@ -289,7 +303,8 @@ def main() -> None:
             # would let them silently overwrite the default value
             continue
         r = load_json(p)
-        if int(r.get("S", 2)) != 2 or r.get("tracking") or r.get("f16_act"):
+        if int(r.get("S", 2)) != ARCH_S.get(arch, 2) or r.get("tracking") \
+                or r.get("f16_act"):
             # S-sweep throughput files (S=4/8): sorted-glob order would let
             # them silently overwrite the S=2 baseline bars (omega's f16
             # CUDA bar once showed the S=8 463ms instead of 93ms)

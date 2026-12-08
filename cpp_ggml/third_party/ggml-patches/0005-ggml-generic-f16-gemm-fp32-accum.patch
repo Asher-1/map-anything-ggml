@@ -1,0 +1,94 @@
+--- a/src/ggml-cuda/ggml-cuda.cu
++++ b/src/ggml-cuda/ggml-cuda.cu
+@@ -1370,6 +1370,10 @@
+ struct batched_mul_mat_traits<GGML_TYPE_F32> {
+     using cuda_type = float;
+     static inline const cublasComputeType_t compute_type = CUBLAS_COMPUTE_32F;
++    // Uniform accessor (patch 0005): the F16 traits needs a FUNCTION (lazy
++    // env read), and a dependent `traits::compute_type()` cannot be parsed
++    // while the other specialisations expose it as a variable.
++    static inline cublasComputeType_t get_compute_type() { return CUBLAS_COMPUTE_32F; }
+     static inline const cudaDataType_t data_type = CUDA_R_32F;
+     static inline const ggml_type ggml_type_val = GGML_TYPE_F32;
+     static inline const float alpha = 1.0f;
+@@ -1384,6 +1388,10 @@
+ struct batched_mul_mat_traits<GGML_TYPE_BF16> {
+     using cuda_type = nv_bfloat16;
+     static inline const cublasComputeType_t compute_type = CUBLAS_COMPUTE_32F;
++    // Uniform accessor (patch 0005): the F16 traits needs a FUNCTION (lazy
++    // env read), and a dependent `traits::compute_type()` cannot be parsed
++    // while the other specialisations expose it as a variable.
++    static inline cublasComputeType_t get_compute_type() { return CUBLAS_COMPUTE_32F; }
+     static inline const cudaDataType_t data_type = CUDA_R_16BF;
+     static inline const ggml_type ggml_type_val = GGML_TYPE_BF16;
+     static inline const float alpha = 1.0f;
+@@ -1397,17 +1405,54 @@
+ template<>
+ struct batched_mul_mat_traits<GGML_TYPE_F16> {
+     using cuda_type = half;
+-    static inline const cublasComputeType_t compute_type = CUBLAS_COMPUTE_16F;
++    // map-anything-ggml patch 0005: OPT-IN FP32 accumulation for F16 operands.
++    // Upstream pins CUBLAS_COMPUTE_16F here, i.e. an F16 x F16 GEMM
++    // accumulates in FP16. Over a 1024- or 4096-wide inner product that is a
++    // precision cliff, not a rounding difference: moge2's 24-block ViT-L
++    // encoder measured local_points med_rel 0.00130 -> 0.00493 and the
++    // recovered focal 0.00053 -> 0.00273 (both FAIL) once its F16 weights
++    // were left F16 instead of widened to F32. CUBLAS_COMPUTE_32F keeps the
++    // operands F16 (11 mantissa bits, WIDER than the TF32 path's 10) and
++    // accumulates in FP32 — the native tensor-core mode on Ampere/Ada, at no
++    // throughput cost. Upstream only reaches FP32 compute (and F32 OPERANDS,
++    // losing the F16 bandwidth win) through prefer_f32_output, which never
++    // fires on SM 8.9 — only on Volta / RDNA4 / CDNA.
++    //
++    // OPT-IN via MAPGGML_F16_GEMM_ACC32, defaulting to upstream behaviour,
++    // because it is NOT universally better: pi4's F16 activation island
++    // writes its dst F16 through patch 0022's direct_out path, and switching
++    // THAT to FP32 accumulate moved the recovered metric scale 0.00468 ->
++    // 0.01538 (3.3x worse) — its gate floor is calibrated against the FP16
++    // accumulator. Set by the builder (MoGe2Impl) before the first GEMM.
++    // A FUNCTION, not an inline variable: an inline static data member is
++    // dynamically initialised before main(), so getenv() there would always
++    // read an unset environment and the opt-in could never turn on.
++    static inline cublasComputeType_t get_compute_type() {
++        static const cublasComputeType_t v = [] {
++            const char * e = getenv("MAPGGML_F16_GEMM_ACC32");
++            return (e && *e) ? CUBLAS_COMPUTE_32F : CUBLAS_COMPUTE_16F;
++        }();
++        return v;
++    }
+     static inline const cudaDataType_t data_type = CUDA_R_16F;
+     static inline const ggml_type ggml_type_val = GGML_TYPE_F16;
+-    static inline const half alpha = 1.0;
+-    static inline const half beta = 0.0;
+-    static inline const void* get_alpha() { static const half val = alpha; return &val; }
+-    static inline const void* get_beta() { static const half val = beta; return &val; }
++    // alpha/beta MUST follow the compute type: cublasGemmEx reads them as
++    // float for CUBLAS_COMPUTE_32F and as half for CUBLAS_COMPUTE_16F.
++    static inline const void* get_alpha() {
++        static const half  v16 = 1.0;
++        static const float v32 = 1.0f;
++        return get_compute_type() == CUBLAS_COMPUTE_16F ? (const void *) &v16
++                                                 : (const void *) &v32;
++    }
++    static inline const void* get_beta() {
++        static const half  v16 = 0.0;
++        static const float v32 = 0.0f;
++        return get_compute_type() == CUBLAS_COMPUTE_16F ? (const void *) &v16
++                                                 : (const void *) &v32;
++    }
+     static inline auto convert(ggml_type src_type) { return ggml_get_to_fp16_cuda(src_type); }
+     static inline auto convert_nc(ggml_type src_type) { return ggml_get_to_fp16_nc_cuda(src_type); }
+ };
+-
+ template<ggml_type compute_type>
+ static void ggml_cuda_mul_mat_cublas_impl(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst) {
+     using traits = batched_mul_mat_traits<compute_type>;
+@@ -1502,7 +1547,7 @@
+     size_t nbd2 = dst->nb[2];
+     size_t nbd3 = dst->nb[3];
+ 
+-    cublasComputeType_t cu_compute_type = traits::compute_type;
++    cublasComputeType_t cu_compute_type = traits::get_compute_type();
+     cudaDataType_t cu_data_type = traits::data_type;
+     cudaDataType_t cu_data_type_a = traits::data_type;
+     cudaDataType_t cu_data_type_b = traits::data_type;
